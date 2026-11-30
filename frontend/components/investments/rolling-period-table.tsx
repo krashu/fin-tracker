@@ -17,7 +17,12 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { MONO, Td, Th } from "@/components/ui/table";
 import { formatPercent } from "@/lib/format";
 import type { PeriodPerformance } from "@/lib/api/portfolio-timeseries";
-import { ROLLING_PERIODS, type RollingPeriod } from "@/lib/investments";
+import {
+  formatBenchmarkLabel,
+  ROLLING_PERIOD_LABELS,
+  ROLLING_PERIODS,
+  type RollingPeriod,
+} from "@/lib/investments";
 import { cn } from "@/lib/utils";
 
 const DASH = <span className="text-muted-foreground">—</span>;
@@ -52,7 +57,8 @@ export function RollingPeriodTable({
   benchmarkName = "Benchmark",
   className,
 }: RollingPeriodTableProps) {
-  // Map periods by key ("1M", "3M", etc.)
+  const benchmarkLabel = formatBenchmarkLabel(benchmarkName);
+  // Map periods by key ("FYTD", "1M", "3M", etc.)
   const periodMap = new Map<string, PeriodPerformance>();
   periods.forEach((p) => periodMap.set(p.period, p));
 
@@ -63,8 +69,8 @@ export function RollingPeriodTable({
           Rolling Period Breakdown
         </CardTitle>
         <p className="text-[12px] text-muted-foreground">
-          Standardized performance and risk parameters across fixed rolling horizons
-          vs. {benchmarkName}
+          Standardized performance and risk parameters across FYTD &amp; rolling
+          horizons vs. {benchmarkLabel}
         </p>
       </CardHeader>
 
@@ -122,7 +128,7 @@ export function RollingPeriodTable({
                               : "bg-muted text-foreground",
                           )}
                         >
-                          {periodKey === "all" ? "All" : periodKey}
+                          {ROLLING_PERIOD_LABELS[periodKey]}
                         </span>
                         {isSelected ? (
                           <span className="text-[10.5px] text-muted-foreground font-normal">
@@ -139,7 +145,7 @@ export function RollingPeriodTable({
                         style={MONO}
                       >
                         {twrPct != null ? (
-                          `${twrPct >= 0 ? "+" : ""}${formatPercent(twrPct)}`
+                          `${twrPct >= 0 ? "+" : "−"}${formatPercent(Math.abs(twrPct), 2)}`
                         ) : (
                           DASH
                         )}
@@ -153,7 +159,7 @@ export function RollingPeriodTable({
                         style={MONO}
                       >
                         {twrAnn != null ? (
-                          `${twrAnn >= 0 ? "+" : ""}${formatPercent(twrAnn)} p.a.`
+                          `${twrAnn >= 0 ? "+" : "−"}${formatPercent(Math.abs(twrAnn), 2)} p.a.`
                         ) : activeDays < 365 ? (
                           SUPPRESSED_DASH
                         ) : (
@@ -169,7 +175,7 @@ export function RollingPeriodTable({
                         style={MONO}
                       >
                         {pXirr != null ? (
-                          `${pXirr >= 0 ? "+" : ""}${formatPercent(pXirr)}`
+                          `${pXirr >= 0 ? "+" : "−"}${formatPercent(Math.abs(pXirr), 2)}`
                         ) : activeDays < 365 ? (
                           SUPPRESSED_DASH
                         ) : (
@@ -185,7 +191,7 @@ export function RollingPeriodTable({
                         style={MONO}
                       >
                         {bXirr != null ? (
-                          `${bXirr >= 0 ? "+" : ""}${formatPercent(bXirr)}`
+                          `${bXirr >= 0 ? "+" : "−"}${formatPercent(Math.abs(bXirr), 2)}`
                         ) : activeDays < 365 ? (
                           SUPPRESSED_DASH
                         ) : (
@@ -201,7 +207,7 @@ export function RollingPeriodTable({
                         style={MONO}
                       >
                         {alpha != null ? (
-                          `${alpha >= 0 ? "+" : ""}${(alpha * 100).toFixed(2)}%`
+                          `${alpha >= 0 ? "+" : "−"}${formatPercent(Math.abs(alpha), 2)}`
                         ) : activeDays < 365 ? (
                           SUPPRESSED_DASH
                         ) : (
@@ -230,7 +236,7 @@ export function RollingPeriodTable({
                     {/* Ann. Volatility */}
                     <Td align="right" borderClass={borderClass}>
                       <span className="tabular-nums text-foreground" style={MONO}>
-                        {vol != null ? formatPercent(vol) : DASH}
+                        {vol != null ? formatPercent(vol, 2) : DASH}
                       </span>
                     </Td>
 

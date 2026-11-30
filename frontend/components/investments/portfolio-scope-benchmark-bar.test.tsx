@@ -23,6 +23,15 @@ const mockAccounts: InvestmentAccountRead[] = [
     currency: "USD",
     is_active: true,
   },
+  {
+    id: 3,
+    name: "HDFC Fixed Deposit",
+    account_type: "bank_fd",
+    provider: "hdfc",
+    external_account_ref: "FD001",
+    currency: "INR",
+    is_active: true,
+  },
 ];
 
 const mockBenchmarks: Benchmark[] = [
@@ -45,7 +54,7 @@ const mockBenchmarks: Benchmark[] = [
 ];
 
 describe("PortfolioScopeBenchmarkBar", () => {
-  it("renders scope pills and benchmark picker", () => {
+  it("renders scope pills, clean FD badge, separated Holder filter, period pills, and TRI benchmark picker", () => {
     renderWithProviders(
       <PortfolioScopeBenchmarkBar
         scope="all"
@@ -53,21 +62,34 @@ describe("PortfolioScopeBenchmarkBar", () => {
         accounts={mockAccounts}
         benchmarks={mockBenchmarks}
         selectedBenchmarkId={1}
+        selectedPeriod="all"
         onScopeChange={vi.fn()}
         onBenchmarkChange={vi.fn()}
+        onSelectPeriod={vi.fn()}
       />,
     );
 
     expect(screen.getByText("All Holdings")).toBeInTheDocument();
     expect(screen.getByText("Zerodha Demat")).toBeInTheDocument();
     expect(screen.getByText("INDmoney US")).toBeInTheDocument();
+    expect(screen.getByText("HDFC Fixed Deposit")).toBeInTheDocument();
+    expect(screen.getByText("FD")).toBeInTheDocument();
+    expect(screen.queryByText("bank_fd")).not.toBeInTheDocument();
+
+    expect(screen.getByText("Holder:")).toBeInTheDocument();
     expect(screen.getByText("Family (Self)")).toBeInTheDocument();
-    expect(screen.getByText("Nifty 50")).toBeInTheDocument();
+    expect(screen.getByText("Nifty 50 TRI")).toBeInTheDocument();
+
+    expect(screen.getByRole("button", { name: "FYTD" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "1M" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "1Y" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "All" })).toBeInTheDocument();
   });
 
-  it("handles scope changes when account pills are clicked", async () => {
+  it("handles scope and period changes when pills are clicked", async () => {
     const user = userEvent.setup();
     const handleScopeChange = vi.fn();
+    const handleSelectPeriod = vi.fn();
 
     renderWithProviders(
       <PortfolioScopeBenchmarkBar
@@ -76,19 +98,20 @@ describe("PortfolioScopeBenchmarkBar", () => {
         accounts={mockAccounts}
         benchmarks={mockBenchmarks}
         selectedBenchmarkId={1}
+        selectedPeriod="all"
         onScopeChange={handleScopeChange}
         onBenchmarkChange={vi.fn()}
+        onSelectPeriod={handleSelectPeriod}
       />,
     );
 
-    const zerodhaPill = screen.getByText("Zerodha Demat");
-    await user.click(zerodhaPill);
-
+    await user.click(screen.getByText("Zerodha Demat"));
     expect(handleScopeChange).toHaveBeenCalledWith("account", 1);
 
-    const allPill = screen.getByText("All Holdings");
-    await user.click(allPill);
-
+    await user.click(screen.getByText("All Holdings"));
     expect(handleScopeChange).toHaveBeenCalledWith("all", null);
+
+    await user.click(screen.getByRole("button", { name: "FYTD" }));
+    expect(handleSelectPeriod).toHaveBeenCalledWith("FYTD");
   });
 });

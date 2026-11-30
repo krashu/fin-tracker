@@ -82,6 +82,9 @@ def test_timeseries_wire_shape_and_points(
     assert pt2["date"] == d2.isoformat()
     assert pt2["portfolio_value_paise"] == 110000
     assert pt2["twr_index_micros"] == 1100000  # +10%
+    assert instrument.asset_class in data["asset_classes"]
+    assert any(p["period"] == "FYTD" for p in data["periods"])
+    assert data["nav_staleness_days"] is not None
 
 
 def test_timeseries_validation_errors(client: TestClient, seeded_user: User) -> None:

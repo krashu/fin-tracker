@@ -4,7 +4,7 @@
  * Portfolio Valuation & Capital Curve Chart (Milestone 2 Phase 5).
  *
  * Dual-series Area/Line chart comparing Portfolio Value (INR) against Net Invested Capital (INR).
- * Includes an optional toggle to display the Cambridge Associates mPME counterfactual value curve.
+ * Includes an explicit toggle for the counterfactual benchmark replay ("If invested in Nifty 50 TRI").
  * Respects rupee privacy masking via `useBalanceHidden()`.
  */
 
@@ -26,9 +26,11 @@ import {
   ChartTooltip,
   type ChartConfig,
 } from "@/components/ui/chart";
+import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { compactINR, formatINR } from "@/lib/format";
 import {
   filterPointsByPeriod,
+  formatBenchmarkLabel,
   type RollingPeriod,
 } from "@/lib/investments";
 import type {
@@ -38,16 +40,16 @@ import type {
 import { cn } from "@/lib/utils";
 
 const CHART_CONFIG = {
-  value: {
+  valuePaise: {
     label: "Portfolio Value",
     color: "var(--primary)",
   },
-  invested: {
+  investedPaise: {
     label: "Net Invested Capital",
     color: "#64748b",
   },
-  mpme: {
-    label: "Benchmark mPME Counterfactual",
+  mpmePaise: {
+    label: "If invested in Benchmark",
     color: "#d97706",
   },
 } satisfies ChartConfig;
@@ -68,7 +70,8 @@ export function ValuationCapitalChart({
   className,
 }: ValuationCapitalChartProps) {
   const { hidden } = useBalanceHidden();
-  const [showMpme, setShowMpme] = useState(true);
+  const [showCounterfactual, setShowCounterfactual] = useState(true);
+  const benchmarkLabel = formatBenchmarkLabel(benchmarkName);
 
   // Filter points for the selected period
   const scopedPoints = useMemo(
@@ -76,16 +79,13 @@ export function ValuationCapitalChart({
     [points, selectedPeriod, periods],
   );
 
-  // Convert paise to rupees for charting
+  // Keep paise units consistent throughout chartData to avoid double-division bugs
   const chartData = useMemo(() => {
     return scopedPoints.map((p) => ({
       date: p.date,
-      value: p.portfolio_value_paise / 100,
-      invested: p.invested_capital_paise / 100,
-      mpme:
-        p.benchmark_value_paise != null
-          ? p.benchmark_value_paise / 100
-          : null,
+      valuePaise: p.portfolio_value_paise,
+      investedPaise: p.invested_capital_paise,
+      mpmePaise: p.benchmark_value_paise,
       gainPaise: p.portfolio_value_paise - p.invested_capital_paise,
     }));
   }, [scopedPoints]);
@@ -93,46 +93,58 @@ export function ValuationCapitalChart({
   const latestPoint = chartData[chartData.length - 1];
   const hasData = chartData.length > 0;
 
+  const counterfactualExplainer = `Counterfactual cashflow replay: shows what your portfolio would be worth if every buy, SIP, and withdrawal had been invested in ${benchmarkLabel} on the exact same dates.`;
+
   return (
     <Card className={cn("overflow-hidden", className)}>
       <CardHeader className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <div className="flex items-center gap-2">
             <CardTitle className="text-base font-semibold">
-              Valuation & Capital Curve
+              Valuation &amp; Capital Curve
             </CardTitle>
             {latestPoint ? (
-              <Badge variant="outline" size="sm" className="font-mono text-[11px]">
-                <Sensitive>{formatINR(latestPoint.value * 100)}</Sensitive>
+              <Badge
+                variant="outline"
+                size="sm"
+                className="tabular-nums text-[11px]"
+              >
+                <Sensitive>{formatINR(latestPoint.valuePaise)}</Sensitive>
               </Badge>
             ) : null}
           </div>
           <p className="text-[12px] text-muted-foreground mt-0.5">
-            Realized portfolio growth against cumulative net capital invested
+            Portfolio market value against cumulative net capital invested
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* Toggle Cambridge Associates mPME counterfactual curve */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Explicit counterfactual benchmark toggle */}
           <button
             type="button"
-            onClick={() => setShowMpme((prev) => !prev)}
+            onClick={() => setShowCounterfactual((prev) => !prev)}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium transition-colors cursor-pointer",
-              showMpme
+              "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer",
+              showCounterfactual
                 ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                 : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
             )}
-            aria-pressed={showMpme}
+            aria-pressed={showCounterfactual}
           >
             <span
               className={cn(
-                "size-2 rounded-full",
-                showMpme ? "bg-amber-500" : "bg-muted-foreground/40",
+                "inline-block h-0 w-3 border-t-2 border-dashed",
+                showCounterfactual
+                  ? "border-amber-600 dark:border-amber-400"
+                  : "border-muted-foreground/50",
               )}
             />
-            <span>mPME ({benchmarkName})</span>
+            <span>If invested in {benchmarkLabel}</span>
           </button>
+          <InfoTooltip
+            label={`About ${benchmarkLabel} counterfactual replay`}
+            content={counterfactualExplainer}
+          />
         </div>
       </CardHeader>
 
@@ -159,12 +171,12 @@ export function ValuationCapitalChart({
                   <linearGradient id="valGrad" x1="0" y1="0" x2="0" y2="1">
                     <stop
                       offset="5%"
-                      stopColor="var(--color-value)"
+                      stopColor="var(--color-valuePaise)"
                       stopOpacity={0.2}
                     />
                     <stop
                       offset="95%"
-                      stopColor="var(--color-value)"
+                      stopColor="var(--color-valuePaise)"
                       stopOpacity={0.0}
                     />
                   </linearGradient>
@@ -206,50 +218,52 @@ export function ValuationCapitalChart({
                   tickLine={false}
                   axisLine={false}
                   width={54}
-                  tickFormatter={(v: number) => compactINR(v)}
-                  className="text-[10px] font-mono"
+                  tickFormatter={(paise: number) => compactINR(paise)}
+                  className="text-[10px] tabular-nums"
                 />
 
                 <ChartTooltip
                   content={({ active, payload }) => {
                     if (!active || !payload?.length) return null;
                     const d = payload[0].payload;
-                    const val = d.value as number;
-                    const inv = d.invested as number;
-                    const mpmeVal = d.mpme as number | null;
+                    const val = d.valuePaise as number;
+                    const inv = d.investedPaise as number;
+                    const mpmeVal = d.mpmePaise as number | null;
                     const gain = d.gainPaise as number;
 
                     return (
-                      <div className="rounded-lg border border-border bg-card p-2.5 shadow-md text-xs min-w-[220px] space-y-1.5">
-                        <div className="border-b border-border/60 pb-1 font-mono text-[11px] text-muted-foreground">
+                      <div className="rounded-lg border border-border bg-card p-2.5 shadow-md text-xs min-w-[230px] space-y-1.5">
+                        <div className="border-b border-border/60 pb-1 text-[11px] tabular-nums text-muted-foreground">
                           {d.date}
                         </div>
 
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-3">
                           <span className="flex items-center gap-1.5 text-foreground/80">
                             <span className="size-2 rounded-full bg-primary" />
                             Portfolio Value:
                           </span>
-                          <span className="font-mono font-semibold tabular-nums text-foreground">
-                            {formatINR(val * 100)}
+                          <span className="font-semibold tabular-nums text-foreground">
+                            {formatINR(val)}
                           </span>
                         </div>
 
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-center justify-between gap-3">
                           <span className="flex items-center gap-1.5 text-muted-foreground">
                             <span className="size-2 rounded-full bg-slate-500" />
                             Invested Capital:
                           </span>
-                          <span className="font-mono tabular-nums text-muted-foreground">
-                            {formatINR(inv * 100)}
+                          <span className="tabular-nums text-muted-foreground">
+                            {formatINR(inv)}
                           </span>
                         </div>
 
-                        <div className="flex items-center justify-between border-t border-border/40 pt-1 text-[11px]">
-                          <span className="text-muted-foreground">Unrealized Gain:</span>
+                        <div className="flex items-center justify-between gap-3 border-t border-border/40 pt-1 text-[11px]">
+                          <span className="text-muted-foreground">
+                            Net Gain (excl. div):
+                          </span>
                           <span
                             className={cn(
-                              "font-mono font-medium tabular-nums",
+                              "font-medium tabular-nums",
                               gain > 0
                                 ? "text-pos"
                                 : gain < 0
@@ -262,14 +276,14 @@ export function ValuationCapitalChart({
                           </span>
                         </div>
 
-                        {showMpme && mpmeVal != null ? (
-                          <div className="flex items-center justify-between border-t border-border/40 pt-1 text-[11px]">
+                        {showCounterfactual && mpmeVal != null ? (
+                          <div className="flex items-center justify-between gap-3 border-t border-border/40 pt-1 text-[11px]">
                             <span className="flex items-center gap-1 text-amber-600 dark:text-amber-400">
                               <span className="size-1.5 rounded-full bg-amber-500" />
-                              mPME Counterfactual:
+                              If invested in {benchmarkLabel}:
                             </span>
-                            <span className="font-mono tabular-nums text-amber-600 dark:text-amber-400">
-                              {formatINR(mpmeVal * 100)}
+                            <span className="tabular-nums text-amber-600 dark:text-amber-400">
+                              {formatINR(mpmeVal)}
                             </span>
                           </div>
                         ) : null}
@@ -280,23 +294,23 @@ export function ValuationCapitalChart({
 
                 {/* Net Invested Capital Line */}
                 <Line
-                  dataKey="invested"
+                  dataKey="investedPaise"
                   name="Invested"
                   type="stepAfter"
-                  stroke="var(--color-invested)"
+                  stroke="var(--color-investedPaise)"
                   strokeWidth={1.75}
                   strokeDasharray="3 3"
                   dot={false}
                   isAnimationActive={false}
                 />
 
-                {/* Benchmark mPME Line */}
-                {showMpme ? (
+                {/* Benchmark Counterfactual Line */}
+                {showCounterfactual ? (
                   <Line
-                    dataKey="mpme"
-                    name="Benchmark mPME"
+                    dataKey="mpmePaise"
+                    name={`If invested in ${benchmarkLabel}`}
                     type="monotone"
-                    stroke="var(--color-mpme)"
+                    stroke="var(--color-mpmePaise)"
                     strokeWidth={1.5}
                     strokeDasharray="4 2"
                     dot={false}
@@ -306,10 +320,10 @@ export function ValuationCapitalChart({
 
                 {/* Portfolio Value Area */}
                 <Area
-                  dataKey="value"
+                  dataKey="valuePaise"
                   name="Value"
                   type="monotone"
-                  stroke="var(--color-value)"
+                  stroke="var(--color-valuePaise)"
                   strokeWidth={2}
                   fill="url(#valGrad)"
                   dot={false}
@@ -324,13 +338,17 @@ export function ValuationCapitalChart({
                 Portfolio Value
               </span>
               <span className="flex items-center gap-1.5">
-                <span className="h-0.5 w-3 bg-slate-500" />
+                <span className="inline-block h-0 w-3.5 border-t-2 border-dashed border-slate-500" />
                 Net Invested Capital (cash in/out)
               </span>
-              {showMpme ? (
-                <span className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400">
-                  <span className="h-0.5 w-3 bg-amber-500" />
-                  Cambridge Associates mPME ({benchmarkName})
+              {showCounterfactual ? (
+                <span className="inline-flex items-center gap-1.5 text-amber-600 dark:text-amber-400">
+                  <span className="inline-block h-0 w-3.5 border-t-2 border-dashed border-[#d97706]" />
+                  <span>{benchmarkLabel} (Same SIP dates)</span>
+                  <InfoTooltip
+                    label="About same-SIP counterfactual"
+                    content={counterfactualExplainer}
+                  />
                 </span>
               ) : null}
             </div>

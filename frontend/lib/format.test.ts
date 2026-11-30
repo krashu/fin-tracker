@@ -108,10 +108,12 @@ describe("formatUnits", () => {
 });
 
 describe("formatPercent", () => {
-  it("formats fractions as percentages with 1 decimal place", () => {
+  it("formats fractions as percentages with 1 decimal place by default and supports 2 decimals", () => {
     expect(formatPercent(0.623)).toBe("62.3%");
     expect(formatPercent(0.05)).toBe("5.0%");
     expect(formatPercent(1)).toBe("100.0%");
+    expect(formatPercent(0.0837, 2)).toBe("8.37%");
+    expect(formatPercent(0.623, 2)).toBe("62.30%");
   });
 });
 

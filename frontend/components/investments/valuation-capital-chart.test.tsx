@@ -27,7 +27,7 @@ const mockPoints: PortfolioTimeseriesPoint[] = [
 ];
 
 describe("ValuationCapitalChart", () => {
-  it("renders valuation chart with latest portfolio value and legend", () => {
+  it("renders valuation chart with latest portfolio value and de-jargonized legend", () => {
     renderWithProviders(
       <ValuationCapitalChart
         points={mockPoints}
@@ -43,6 +43,9 @@ describe("ValuationCapitalChart", () => {
     expect(
       screen.getByText(/Net Invested Capital \(cash in\/out\)/),
     ).toBeInTheDocument();
+    expect(screen.getByText("Nifty 50 TRI (Same SIP dates)")).toBeInTheDocument();
+    expect(screen.queryByText(/Cambridge Associates/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\bmPME\b/i)).not.toBeInTheDocument();
   });
 
   it("masks balance when initialBalanceHidden is true", () => {
@@ -59,7 +62,7 @@ describe("ValuationCapitalChart", () => {
     expect(screen.getByText("••••")).toBeInTheDocument();
   });
 
-  it("allows toggling the benchmark mPME curve", async () => {
+  it("allows toggling the counterfactual benchmark curve", async () => {
     const user = userEvent.setup();
     renderWithProviders(
       <ValuationCapitalChart
@@ -70,12 +73,15 @@ describe("ValuationCapitalChart", () => {
     );
 
     const toggleBtn = screen.getByRole("button", {
-      name: /mPME \(Nifty 50\)/,
+      name: /If invested in Nifty 50 TRI/,
     });
     expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
 
     await user.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
+    expect(
+      screen.queryByText("Nifty 50 TRI (Same SIP dates)"),
+    ).not.toBeInTheDocument();
   });
 
   it("handles empty points state cleanly", () => {

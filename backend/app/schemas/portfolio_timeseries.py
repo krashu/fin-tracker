@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -26,7 +26,7 @@ class PortfolioTimeseriesPoint(BaseModel):
 class PeriodPerformance(BaseModel):
     """Performance breakdown over a specific time window."""
 
-    period: str  # e.g. "1M", "3M", "6M", "1Y", "3Y", "5Y", "all"
+    period: str  # e.g. "FYTD", "1M", "3M", "6M", "1Y", "3Y", "5Y", "all"
     start_date: date
     end_date: date
     twr_pct: float | None
@@ -48,5 +48,8 @@ class PortfolioTimeseriesResponse(BaseModel):
     end_date: date
     benchmark_id: int | None = None
     benchmark_name: str | None = None
+    asset_classes: list[str] = Field(default_factory=list)
+    last_nav_updated_at: datetime | None = None
+    nav_staleness_days: int | None = None
     points: list[PortfolioTimeseriesPoint] = Field(default_factory=list)
     periods: list[PeriodPerformance] = Field(default_factory=list)

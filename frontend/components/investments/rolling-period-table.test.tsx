@@ -5,6 +5,19 @@ import type { PeriodPerformance } from "@/lib/api/portfolio-timeseries";
 
 const mockPeriods: PeriodPerformance[] = [
   {
+    period: "FYTD",
+    start_date: "2025-04-01",
+    end_date: "2026-01-31",
+    twr_pct: 0.1425,
+    twr_annualized: null,
+    xirr: null,
+    benchmark_xirr: null,
+    alpha: null,
+    max_drawdown: -0.025,
+    volatility_annualized: 0.1234,
+    active_days: 306,
+  },
+  {
     period: "1M",
     start_date: "2026-01-01",
     end_date: "2026-01-31",
@@ -33,7 +46,7 @@ const mockPeriods: PeriodPerformance[] = [
 ];
 
 describe("RollingPeriodTable", () => {
-  it("renders table headers and period rows", () => {
+  it("renders table headers and period rows including FYTD with 2 decimal places", () => {
     renderWithProviders(
       <RollingPeriodTable
         periods={mockPeriods}
@@ -44,21 +57,27 @@ describe("RollingPeriodTable", () => {
     );
 
     expect(screen.getByText("Rolling Period Breakdown")).toBeInTheDocument();
+    expect(screen.getByText(/vs\. Nifty 50 TRI/)).toBeInTheDocument();
     expect(screen.getByText("TWR")).toBeInTheDocument();
     expect(screen.getByText("Annualized TWR")).toBeInTheDocument();
     expect(screen.getByText("Alpha (α)")).toBeInTheDocument();
     expect(screen.getByText("Max Drawdown")).toBeInTheDocument();
 
-    // Check 1M row metrics
-    expect(screen.getByText("+5.0%")).toBeInTheDocument();
-    expect(screen.getByText("+12.0%")).toBeInTheDocument();
-    expect(screen.getByText("+2.00%")).toBeInTheDocument(); // Alpha
+    // FYTD row
+    expect(screen.getByText("FYTD")).toBeInTheDocument();
+    expect(screen.getByText("+14.25%")).toBeInTheDocument();
+    expect(screen.getByText("-2.50%")).toBeInTheDocument();
+
+    // Check 1M & 1Y row metrics in 2dp
+    expect(screen.getByText("+5.00%")).toBeInTheDocument();
+    expect(screen.getByText("+22.00%")).toBeInTheDocument();
+    expect(screen.getByText("+7.00%")).toBeInTheDocument();
 
     // Active indicator
     expect(screen.getByText("(active)")).toBeInTheDocument();
   });
 
-  it("calls onSelectPeriod when another period row is clicked", async () => {
+  it("calls onSelectPeriod when FYTD or another period row is clicked", async () => {
     const user = userEvent.setup();
     const handleSelectPeriod = vi.fn();
 
@@ -71,9 +90,10 @@ describe("RollingPeriodTable", () => {
       />,
     );
 
-    const yearRowLabel = screen.getByText("1Y");
-    await user.click(yearRowLabel);
+    await user.click(screen.getByText("FYTD"));
+    expect(handleSelectPeriod).toHaveBeenCalledWith("FYTD");
 
+    await user.click(screen.getByText("1Y"));
     expect(handleSelectPeriod).toHaveBeenCalledWith("1Y");
   });
 });

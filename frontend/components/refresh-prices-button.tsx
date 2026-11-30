@@ -23,14 +23,19 @@
  * No toast (the app has none); an always-mounted aria-live region announces the
  * outcome to screen readers (the icon tint alone is invisible to them).
  */
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState } from "react";
+import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 
 import {
   type BenchmarkRefreshSummary,
+  type HoldingsResponse,
   type NavRefreshSummary,
+  type PortfolioPerformanceResponse,
   refreshBenchmarks,
   refreshInstrumentNavs,
 } from "@/lib/api/client";
+import type { PortfolioTimeseriesResponse } from "@/lib/api/portfolio-timeseries";
+import { STALENESS_WARN_DAYS } from "@/lib/investments";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { IconAlert, IconRefresh, IconX } from "@/components/icons";
@@ -39,6 +44,12 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 
 // `null` = the task ran but rejected (transport failure); a summary = it returned
 // (possibly with its own per-source fetch_errors/warnings). `benchmark` is absent
@@ -48,12 +59,116 @@ type RefreshOutcome = {
   benchmark?: BenchmarkRefreshSummary | null;
 };
 
+type CacheFreshness = {
+  stalenessDays: number | null;
+  lastValuationDate: string | null;
+};
+
+function readCacheFreshness(queryClient: QueryClient): CacheFreshness {
+  const queries = queryClient.getQueryCache().getAll();
+  for (const q of queries) {
+    if (
+      q.queryKey[0] === "portfolio" &&
+      q.queryKey[1] === "timeseries" &&
+      q.state.data
+    ) {
+      const ts = q.state.data as PortfolioTimeseriesResponse;
+      if (ts.nav_staleness_days != null || ts.last_nav_updated_at != null) {
+        return {
+          stalenessDays: ts.nav_staleness_days ?? null,
+          lastValuationDate: ts.last_nav_updated_at
+            ? ts.last_nav_updated_at.slice(0, 10)
+            : ts.end_date,
+        };
+      }
+    }
+  }
+  for (const q of queries) {
+    if (
+      q.queryKey[0] === "portfolio" &&
+      q.queryKey[1] === "performance" &&
+      q.state.data
+    ) {
+      const perf = q.state.data as PortfolioPerformanceResponse;
+      if (perf.nav_staleness_days != null) {
+        return {
+          stalenessDays: perf.nav_staleness_days,
+          lastValuationDate: null,
+        };
+      }
+    }
+  }
+  for (const q of queries) {
+    if (q.queryKey[0] === "holdings" && q.state.data) {
+      const holdings = (q.state.data as HoldingsResponse).holdings ?? [];
+      const ages = holdings
+        .map((h) => h.nav_staleness_days)
+        .filter((d): d is number => d != null);
+      if (ages.length > 0) {
+        return {
+          stalenessDays: Math.max(...ages),
+          lastValuationDate: null,
+        };
+      }
+    }
+  }
+  return { stalenessDays: null, lastValuationDate: null };
+}
+
+function formatSyncClock(d: Date): string {
+  return d.toLocaleTimeString("en-IN", {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 export function RefreshPricesButton({
   scope = "all",
 }: {
   scope?: "all" | "navs";
 }) {
   const queryClient = useQueryClient();
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [freshness, setFreshness] = useState<CacheFreshness>(() =>
+    readCacheFreshness(queryClient),
+  );
+
+  useEffect(() => {
+    let active = true;
+    let scheduled = false;
+
+    const syncFreshness = () => {
+      if (!active) return;
+      const next = readCacheFreshness(queryClient);
+      setFreshness((prev) =>
+        prev.stalenessDays === next.stalenessDays &&
+        prev.lastValuationDate === next.lastValuationDate
+          ? prev
+          : next,
+      );
+    };
+
+    const scheduleSync = () => {
+      if (!active || scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        syncFreshness();
+      });
+    };
+
+    syncFreshness();
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" && event.type !== "removed") return;
+      const root = event.query.queryKey[0];
+      if (root !== "portfolio" && root !== "holdings") return;
+      scheduleSync();
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [queryClient]);
 
   const mutation = useMutation({
     mutationFn: async (): Promise<RefreshOutcome> => {
@@ -81,6 +196,7 @@ export function RefreshPricesButton({
       // holdings table, dashboard net worth, and the /portfolio tiles + per-holding
       // XIRR + benchmark comparison (the ["portfolio"] prefix covers summary AND
       // performance). A failed source self-shows via the panel; what DID update refetches.
+      setLastSyncedAt(new Date());
       queryClient.invalidateQueries({ queryKey: ["holdings"] });
       queryClient.invalidateQueries({ queryKey: ["dashboards"] });
       queryClient.invalidateQueries({ queryKey: ["portfolio"] });
@@ -154,25 +270,67 @@ export function RefreshPricesButton({
     ? `${benchSummary.benchmarks_refreshed} refreshed · ${benchSummary.fetch_errors} ${benchSummary.fetch_errors === 1 ? "error" : "errors"}`
     : null;
 
+  const staleDays = freshness.stalenessDays;
+  const isStale = staleDays != null && staleDays >= STALENESS_WARN_DAYS;
+  const syncCaption = mutation.isPending
+    ? "Syncing prices…"
+    : lastSyncedAt
+      ? `Synced ${formatSyncClock(lastSyncedAt)}`
+      : staleDays != null
+        ? staleDays === 0
+          ? "Prices up to date"
+          : `Prices ${staleDays}d old`
+        : null;
+
+  const tooltipText = mutation.isPending
+    ? "Refreshing prices from AMFI & Yahoo Finance…"
+    : lastSyncedAt
+      ? `Last synced today at ${formatSyncClock(lastSyncedAt)} · Click to re-fetch AMFI & Yahoo quotes`
+      : staleDays != null
+        ? staleDays === 0
+          ? `NAVs current${freshness.lastValuationDate ? ` (as of ${freshness.lastValuationDate})` : ""} · Click to refresh`
+          : `Oldest holding NAV is ${staleDays} day${staleDays === 1 ? "" : "s"} old · Click to refresh`
+        : "Refresh market prices (AMFI NAVs & Yahoo quotes)";
+
   return (
-    <div className="flex items-center gap-1">
-      <Button
-        type="button"
-        variant="outline"
-        size="icon-sm"
-        onClick={() => mutation.mutate()}
-        disabled={mutation.isPending}
-        aria-label="Refresh prices"
-        title="Refresh prices"
-      >
-        <IconRefresh
+    <div className="flex items-center gap-2">
+      {syncCaption ? (
+        <span
           className={cn(
-            "size-4",
-            mutation.isPending && "animate-spin",
-            iconTint,
+            "text-[11px] leading-none whitespace-nowrap",
+            isStale && !lastSyncedAt
+              ? "text-amber-600 dark:text-amber-400"
+              : "text-muted-foreground",
           )}
-        />
-      </Button>
+        >
+          {syncCaption}
+        </span>
+      ) : null}
+
+      <TooltipProvider delayDuration={150}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon-sm"
+              onClick={() => mutation.mutate()}
+              disabled={mutation.isPending}
+              aria-label="Refresh prices"
+              title={tooltipText}
+            >
+              <IconRefresh
+                className={cn(
+                  "size-4",
+                  mutation.isPending && "animate-spin",
+                  iconTint,
+                )}
+              />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{tooltipText}</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
 
       {showAlert ? (
         <DropdownMenu>

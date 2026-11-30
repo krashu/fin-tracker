@@ -26,6 +26,7 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.orm import Session
 
 from app.core import clock
+from app.core.fiscal_year import fy_start_year
 from app.core.log_config import get_logger
 from app.models.benchmark import Benchmark, BenchmarkNav
 from app.models.instrument import Instrument
@@ -39,6 +40,7 @@ from app.schemas.portfolio_timeseries import (
     PortfolioTimeseriesResponse,
     ScopeTypeStr,
 )
+from app.services.holdings_service import max_staleness_days
 from app.services.market_pricing import (
     filled_series,
     get_instrument,
@@ -400,11 +402,8 @@ def calculate_portfolio_report(
                     cur_d += timedelta(days=1)
                 prices_by_key[target_b_key] = b_map
 
-    # Fallback to last known trade price for instruments without market data
+    # Chronological fallback trade price for instruments without daily market data
     last_trade_price: dict[str, float] = {}
-    for t in sorted(valid_trades, key=lambda x: x.trade_date):
-        if abs(t.units) > _EPS:
-            last_trade_price[t.price_key] = abs(t.amount / t.units)
 
     # Benchmark preparation (Cambridge Associates mPME)
     b_inst = instruments.get(benchmark_key) if benchmark_key else None
@@ -460,6 +459,8 @@ def calculate_portfolio_report(
 
         # Process trades on this day
         if curr_day in trades_by_date:
+            day_units_by_key: dict[str, float] = defaultdict(float)
+            day_amt_by_key: dict[str, float] = defaultdict(float)
             for t in trades_by_date[curr_day]:
                 current_units[t.price_key] += t.units
                 day_net_inflow += t.amount
@@ -467,6 +468,13 @@ def calculate_portfolio_report(
                     day_gross_inflow += t.amount
                 day_dividend += t.dividend
                 cum_net_invested += t.amount
+                if abs(t.units) > _EPS:
+                    day_units_by_key[t.price_key] += t.units
+                    day_amt_by_key[t.price_key] += t.amount
+
+            for k, u in day_units_by_key.items():
+                if abs(u) > _EPS:
+                    last_trade_price[k] = abs(day_amt_by_key[k] / u)
 
         # Value current units in INR
         day_value = 0.0
@@ -554,14 +562,15 @@ def calculate_portfolio_report(
 
     portfolio_xirr = compute_xirr(xirr_dates, xirr_amounts)
 
-    # Max Drawdown
-    peak = 0.0
+    # Max Drawdown (unitized TWR peak-to-trough decline, GIPS standard)
+    peak_twr = 1.0
     max_dd = 0.0
     for p in daily_points:
-        if p.value > peak:
-            peak = p.value
-        elif peak > _EPS:
-            dd = (p.value - peak) / peak
+        twr_val = 1.0 + p.cumulative_twr
+        if twr_val > peak_twr:
+            peak_twr = twr_val
+        elif peak_twr > _EPS:
+            dd = (twr_val - peak_twr) / peak_twr
             if dd < max_dd:
                 max_dd = dd
 
@@ -680,10 +689,11 @@ def compute_period_performances(
     if not daily_points:
         return []
 
-    points_by_date = {p.day: p for p in daily_points}
     earliest_date = daily_points[0].day
+    fy_start = date(fy_start_year(as_of), 4, 1)
 
     periods_config = [
+        ("FYTD", fy_start),
         ("1M", as_of - timedelta(days=30)),
         ("3M", as_of - timedelta(days=91)),
         ("6M", as_of - timedelta(days=182)),
@@ -706,10 +716,10 @@ def compute_period_performances(
 
         end_pt = window_points[-1]
 
-        # TWR over window: I_end / I_{start-1} - 1
-        # If period_start is earliest_date, base is 1.0
-        day_before = period_start - timedelta(days=1)
-        prev_pt = points_by_date.get(day_before)
+        # TWR over window: I_end / I_{anchor} - 1
+        # Anchor strictly to the last available point before period_start (GIPS standard)
+        prev_pts = [p for p in daily_points if p.day < period_start]
+        prev_pt = prev_pts[-1] if prev_pts else None
         prev_twr_index = (1.0 + prev_pt.cumulative_twr) if prev_pt else 1.0
         end_twr_index = 1.0 + end_pt.cumulative_twr
 
@@ -723,14 +733,15 @@ def compute_period_performances(
 
         active_days = sum(1 for p in window_points if p.is_invested)
 
-        # Max Drawdown
-        peak = 0.0
+        # Max Drawdown across window relative to period entry (unitized TWR)
+        peak_twr = 1.0
         max_dd = 0.0
         for p in window_points:
-            if p.value > peak:
-                peak = p.value
-            elif peak > _EPS:
-                dd = (p.value - peak) / peak
+            curr_index = (1.0 + p.cumulative_twr) / prev_twr_index if prev_twr_index > _EPS else 1.0
+            if curr_index > peak_twr:
+                peak_twr = curr_index
+            elif peak_twr > _EPS:
+                dd = (curr_index - peak_twr) / peak_twr
                 if dd < max_dd:
                     max_dd = dd
 
@@ -843,6 +854,63 @@ def persist_portfolio_snapshots(
     session.execute(insert(PortfolioDailySnapshot), rows)
 
 
+def _scope_metadata(
+    session: Session,
+    user_id: UUID,
+    *,
+    scope_type: str,
+    scope_id: int | None,
+    as_of: date,
+) -> tuple[list[str], datetime | None, int | None]:
+    """Compute asset-class scope and NAV valuation freshness for the active scope."""
+    inst_rows = session.scalars(
+        select(Instrument).where(
+            Instrument.user_id == user_id,
+            Instrument.archived_at.is_(None),
+        )
+    ).all()
+    if not inst_rows:
+        return [], None, None
+    inst_by_id = {inst.id: inst for inst in inst_rows}
+
+    txn_stmt = select(
+        InvestmentTransaction.instrument_id,
+        InvestmentTransaction.transaction_type,
+        InvestmentTransaction.units,
+    ).where(InvestmentTransaction.user_id == user_id)
+    if scope_type == "account" and scope_id is not None and scope_id > 0:
+        txn_stmt = txn_stmt.where(InvestmentTransaction.account_id == scope_id)
+
+    net_units: dict[int, float] = defaultdict(float)
+    traded_ids: set[int] = set()
+    for inst_id, ttype, units in session.execute(txn_stmt).all():
+        if inst_id not in inst_by_id:
+            continue
+        traded_ids.add(inst_id)
+        u = float(units)
+        if ttype in ("buy", "sip", "switch_in", "bonus", "split"):
+            net_units[inst_id] += u
+        elif ttype in ("sell", "switch_out"):
+            net_units[inst_id] -= u
+
+    held_ids = {iid for iid, u in net_units.items() if u > _EPS}
+    active_ids = held_ids if held_ids else traded_ids
+    scoped_insts = [inst_by_id[iid] for iid in active_ids if iid in inst_by_id]
+
+    asset_classes: list[str] = sorted({str(inst.asset_class) for inst in scoped_insts})
+    stamps = [
+        inst.nav_updated_at
+        for inst in scoped_insts
+        if inst.current_nav is not None and inst.nav_updated_at is not None
+    ]
+    last_nav_updated_at = max(stamps) if stamps else None
+    nav_staleness_days = max_staleness_days(
+        (inst.nav_updated_at for inst in scoped_insts if inst.current_nav is not None),
+        as_of=as_of,
+    )
+    return asset_classes, last_nav_updated_at, nav_staleness_days
+
+
 def get_or_compute_portfolio_timeseries(
     session: Session,
     user_id: UUID,
@@ -898,6 +966,14 @@ def get_or_compute_portfolio_timeseries(
         benchmark_id=benchmark_id,
     )
 
+    asset_classes, last_nav_updated_at, nav_staleness_days = _scope_metadata(
+        session,
+        user_id,
+        scope_type=scope_type,
+        scope_id=resolved_scope_id,
+        as_of=end_date,
+    )
+
     if not report.daily_series:
         resp = PortfolioTimeseriesResponse(
             scope=scope_type,
@@ -906,6 +982,9 @@ def get_or_compute_portfolio_timeseries(
             end_date=end_date,
             benchmark_id=benchmark_id,
             benchmark_name=benchmark_name,
+            asset_classes=asset_classes,
+            last_nav_updated_at=last_nav_updated_at,
+            nav_staleness_days=nav_staleness_days,
             points=[],
             periods=[],
         )
@@ -952,6 +1031,9 @@ def get_or_compute_portfolio_timeseries(
         end_date=end_date,
         benchmark_id=benchmark_id,
         benchmark_name=benchmark_name,
+        asset_classes=asset_classes,
+        last_nav_updated_at=last_nav_updated_at,
+        nav_staleness_days=nav_staleness_days,
         points=filtered_points,
         periods=periods,
     )

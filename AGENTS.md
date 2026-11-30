@@ -26,7 +26,7 @@ Run from repo root. Fast loop drops coverage, real-PDF, and slow tests; migratio
 |---|---|---|
 | Full suite | `cd backend && uv run pytest -n auto` | Enforces 75% coverage floor (`services/`, `parsers/`) |
 | Fast loop | `cd backend && uv run pytest --no-cov -m "not real_pdf and not slow" -n auto` | Inner dev loop; skips slow migrations |
-| Single test | `cd backend && uv run pytest tests/<path> -k <test_name>` | Run without `-n auto` (avoids 17s xdist worker boot); use `-n0` for `--pdb` |
+| Single test | `cd backend && uv run pytest --no-cov tests/<path> -k <test_name>` | Run without `-n auto` (avoids 17s xdist worker boot); use `-n0` for `--pdb` |
 | Backend lint | `cd backend && uv run ruff check .` | Append `--fix` to autofix |
 | Backend typecheck | `cd backend && uv run python -m ty check app` | `python -m ty` required for Windows venv; gates `app/` only |
 | Frontend lint | `cd frontend && pnpm lint` | ESLint |

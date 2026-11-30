@@ -23,8 +23,10 @@ from app.services.market_pricing import (
     upsert_prices,
 )
 from app.services.portfolio_analytics_service import (
+    DailyValuationPoint,
     TradeItem,
     calculate_portfolio_report,
+    compute_period_performances,
     get_or_compute_portfolio_timeseries,
     invalidate_portfolio_cache,
     invalidate_portfolio_snapshots,
@@ -311,3 +313,78 @@ def test_portfolio_timeseries_get_and_cache(session: Session):
     # Invalidate snapshots from d2
     pruned = invalidate_portfolio_snapshots(session, user_id=u_id, from_date=d2)
     assert pruned >= 1
+
+
+def test_fytd_period_boundaries_indian_fiscal_year():
+    """FYTD starts April 1 of the current Indian financial year (e.g. Nov 2026 -> 2026-04-01)."""
+    d_pre = date(2026, 3, 31)
+    d_apr1 = date(2026, 4, 1)
+    d_nov = date(2026, 11, 29)
+
+    points = [
+        DailyValuationPoint(
+            day=d_pre,
+            value=100_000.0,
+            net_invested=100_000.0,
+            gain=0.0,
+            daily_return=0.0,
+            cumulative_twr=0.10,  # 1.10 index before FY start
+        ),
+        DailyValuationPoint(
+            day=d_apr1,
+            value=105_000.0,
+            net_invested=100_000.0,
+            gain=5_000.0,
+            daily_return=0.05,
+            cumulative_twr=0.155,
+        ),
+        DailyValuationPoint(
+            day=d_nov,
+            value=121_000.0,
+            net_invested=100_000.0,
+            gain=21_000.0,
+            daily_return=0.10,
+            cumulative_twr=0.21,  # 1.21 / 1.10 - 1 = +10.0% in FYTD
+        ),
+    ]
+
+    periods = compute_period_performances(points, [], d_nov)
+    fytd = next((p for p in periods if p.period == "FYTD"), None)
+    assert fytd is not None
+    assert fytd.start_date == date(2026, 4, 1)
+    assert fytd.end_date == d_nov
+    assert fytd.twr_pct == pytest.approx(0.10, abs=1e-4)
+
+    # Jan-Mar falls into FY starting previous year (e.g. Feb 2026 -> 2025-04-01)
+    d_feb = date(2026, 2, 15)
+    feb_points = [
+        DailyValuationPoint(
+            day=date(2025, 3, 31),
+            value=100_000.0,
+            net_invested=100_000.0,
+            gain=0.0,
+            daily_return=0.0,
+            cumulative_twr=0.0,
+        ),
+        DailyValuationPoint(
+            day=date(2025, 4, 1),
+            value=102_000.0,
+            net_invested=100_000.0,
+            gain=2_000.0,
+            daily_return=0.02,
+            cumulative_twr=0.02,
+        ),
+        DailyValuationPoint(
+            day=d_feb,
+            value=112_000.0,
+            net_invested=100_000.0,
+            gain=12_000.0,
+            daily_return=0.05,
+            cumulative_twr=0.12,
+        ),
+    ]
+    feb_periods = compute_period_performances(feb_points, [], d_feb)
+    feb_fytd = next((p for p in feb_periods if p.period == "FYTD"), None)
+    assert feb_fytd is not None
+    assert feb_fytd.start_date == date(2025, 4, 1)
+    assert feb_fytd.twr_pct == pytest.approx(0.12, abs=1e-4)

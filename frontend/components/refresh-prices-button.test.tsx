@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
 import { RefreshPricesButton } from "./refresh-prices-button";
@@ -41,11 +43,64 @@ describe("RefreshPricesButton (components/refresh-prices-button.tsx)", () => {
       expect(screen.getByRole("status")).toHaveTextContent("Prices updated.");
     });
 
+    expect(screen.getByText(/^Synced /)).toBeInTheDocument();
     expect(navCalled).toBe(true);
     expect(benchCalled).toBe(true);
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["holdings"] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["dashboards"] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["portfolio"] });
+  });
+
+  it("surfaces cached freshness caption when holdings data is already in cache", async () => {
+    const { queryClient } = renderWithProviders(<RefreshPricesButton scope="navs" />);
+    queryClient.setQueryData(["holdings", { account_id: null }], {
+      holdings: [{ nav_staleness_days: 0 }],
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Prices up to date")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Refresh prices" }),
+      ).toHaveAttribute("title", expect.stringContaining("NAVs current"));
+    });
+  });
+
+  it("does not trigger setState-in-render when another component mounts useQuery", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    function SiblingWithQuery() {
+      useQuery({
+        queryKey: ["spend-by-tag", { month: "2026-11" }],
+        queryFn: async () => ({ items: [] }),
+      });
+      return <div>Sibling</div>;
+    }
+
+    function Harness() {
+      const [showSibling, setShowSibling] = useState(false);
+      return (
+        <div>
+          <RefreshPricesButton scope="all" />
+          <button type="button" onClick={() => setShowSibling(true)}>
+            Mount sibling
+          </button>
+          {showSibling ? <SiblingWithQuery /> : null}
+        </div>
+      );
+    }
+
+    const { user } = renderWithProviders(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Mount sibling" }));
+    expect(await screen.findByText("Sibling")).toBeInTheDocument();
+
+    const setStateWarnings = errorSpy.mock.calls.filter((args) =>
+      args.some(
+        (arg) =>
+          typeof arg === "string" &&
+          arg.includes("Cannot update a component"),
+      ),
+    );
+    expect(setStateWarnings).toHaveLength(0);
+    errorSpy.mockRestore();
   });
 
   it("triggers only nav refresh when scope='navs'", async () => {

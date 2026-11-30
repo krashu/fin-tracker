@@ -42,6 +42,9 @@ export type PortfolioTimeseriesResponse = {
   end_date: string;
   benchmark_id: number | null;
   benchmark_name: string | null;
+  asset_classes?: string[];
+  last_nav_updated_at?: string | null;
+  nav_staleness_days?: number | null;
   points: PortfolioTimeseriesPoint[];
   periods: PeriodPerformance[];
 };

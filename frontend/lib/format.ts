@@ -189,10 +189,22 @@ const pctFmt = new Intl.NumberFormat("en-IN", {
   maximumFractionDigits: 1,
 });
 
-/** Format a fraction as a percentage ("0.623" → "62.3%"). Sign-agnostic: the
- * caller prepends its own ± and color, so pass `Math.abs(fraction)` for a signed
- * display. Used for allocation % and XIRR, which are ratios — never money, never
- * masked by hide-balance. */
-export function formatPercent(fraction: number): string {
-  return pctFmt.format(fraction);
+const pct2Fmt = new Intl.NumberFormat("en-IN", {
+  style: "percent",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+/** Format a fraction as a percentage ("0.623" → "62.3%", or "62.30%" with
+ *  `decimals = 2`). Sign-agnostic: the caller prepends its own ± and color,
+ *  so pass `Math.abs(fraction)` for a signed display. Used for allocation %,
+ *  XIRR, TWR, and risk ratios — never money, never masked by hide-balance. */
+export function formatPercent(fraction: number, decimals = 1): string {
+  if (decimals === 1) return pctFmt.format(fraction);
+  if (decimals === 2) return pct2Fmt.format(fraction);
+  return new Intl.NumberFormat("en-IN", {
+    style: "percent",
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(fraction);
 }

@@ -25,6 +25,7 @@ import {
 } from "@/lib/api/portfolio-timeseries";
 import type { RollingPeriod } from "@/lib/investments";
 import { cn } from "@/lib/utils";
+import { IconPieChart, IconScale, IconTrend } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { AllocationTargetCard } from "@/src/components/portfolio/allocation-target-card";
@@ -90,8 +91,10 @@ export function PortfolioDashboardView() {
         accounts={accounts}
         benchmarks={benchmarks}
         selectedBenchmarkId={selectedBenchmarkId ?? timeseries?.benchmark_id ?? null}
+        selectedPeriod={selectedPeriod}
         onScopeChange={handleScopeChange}
         onBenchmarkChange={handleBenchmarkChange}
+        onSelectPeriod={setSelectedPeriod}
         isLoading={isPending}
       />
 
@@ -132,8 +135,8 @@ export function PortfolioDashboardView() {
       {isEmpty ? (
         <Card className="border-dashed border-border py-12">
           <CardContent className="flex flex-col items-center justify-center text-center gap-3">
-            <div className="size-10 rounded-full bg-muted flex items-center justify-center text-muted-foreground text-lg">
-              📈
+            <div className="size-10 rounded-full bg-muted flex items-center justify-center text-muted-foreground">
+              <IconTrend className="size-5" />
             </div>
             <div className="space-y-1">
               <h3 className="font-semibold text-base">No investment history recorded</h3>
@@ -163,48 +166,50 @@ export function PortfolioDashboardView() {
             periods={periods}
             selectedPeriod={selectedPeriod}
             benchmarkName={benchmarkName}
+            assetClasses={timeseries?.asset_classes}
+            navStalenessDays={timeseries?.nav_staleness_days ?? null}
             isLoading={isPending}
           />
 
           {/* 3. Segmented Workspace Tabs */}
-          <div className="flex items-center gap-2 border-b border-border/60 pb-3">
+          <div className="flex flex-wrap items-center gap-2 border-b border-border/60 pb-3">
             <button
               type="button"
               onClick={() => setActiveTab("performance")}
               className={cn(
-                "inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors",
+                "inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer",
                 activeTab === "performance"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
             >
-              <span>📊</span>
-              <span>Performance & Valuation</span>
+              <IconTrend className="size-3.5" />
+              <span>Performance &amp; Valuation</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab("allocation")}
               className={cn(
-                "inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors",
+                "inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer",
                 activeTab === "allocation"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
             >
-              <span>🎯</span>
-              <span>Asset Allocation & Drift</span>
+              <IconPieChart className="size-3.5" />
+              <span>Asset Allocation &amp; Drift</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab("rebalance")}
               className={cn(
-                "inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors",
+                "inline-flex items-center gap-2 rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer",
                 activeTab === "rebalance"
                   ? "bg-primary text-primary-foreground shadow-sm"
                   : "bg-muted/50 text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
             >
-              <span>⚖️</span>
+              <IconScale className="size-3.5" />
               <span>Rebalance Desk</span>
             </button>
           </div>
@@ -219,7 +224,6 @@ export function PortfolioDashboardView() {
                   periods={periods}
                   benchmarkName={benchmarkName}
                   selectedPeriod={selectedPeriod}
-                  onSelectPeriod={setSelectedPeriod}
                 />
 
                 <ValuationCapitalChart

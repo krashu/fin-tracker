@@ -32,6 +32,8 @@ isn't needed for the core demo.
 
 from __future__ import annotations
 
+import math
+import random
 from collections import Counter
 from datetime import date as date_t
 from datetime import timedelta
@@ -767,7 +769,13 @@ def _seed_benchmark_navs(session: Session, *, today: date_t) -> None:
     cur = start_date
     nav_val = Decimal("195.00")
     rows: list[dict[str, object]] = []
-    step = Decimal("0.08")
+
+    # 100% deterministic pseudo-random market walk with authentic Nifty 50 volatility (~12% p.a.)
+    # and realistic pullbacks including the October 2026 dip
+    rng = random.Random(42)
+    daily_mu = 0.035 / 365.0
+    daily_sigma = 0.12 / math.sqrt(365.0)
+
     while cur <= today:
         rows.append(
             {
@@ -776,7 +784,15 @@ def _seed_benchmark_navs(session: Session, *, today: date_t) -> None:
                 "nav": nav_val,
             }
         )
-        nav_val = (nav_val + step).quantize(Decimal("0.01"))
+        dip_factor = 0.0
+        if date_t(2026, 10, 1) <= cur <= date_t(2026, 10, 20):
+            dip_factor = -0.002
+        elif date_t(2026, 10, 21) <= cur <= date_t(2026, 10, 31):
+            dip_factor = 0.001
+
+        ret = rng.gauss(daily_mu + dip_factor, daily_sigma)
+        next_nav = max(150.0, float(nav_val) * (1.0 + ret))
+        nav_val = Decimal(str(round(next_nav, 2))).quantize(Decimal("0.01"))
         cur += timedelta(days=1)
 
     insert_skip_existing(

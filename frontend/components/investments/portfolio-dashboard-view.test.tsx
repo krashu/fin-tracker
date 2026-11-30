@@ -37,6 +37,8 @@ const mockTimeseries: PortfolioTimeseriesResponse = {
   end_date: "2026-01-31",
   benchmark_id: 1,
   benchmark_name: "Nifty 50",
+  asset_classes: ["indian_equity"],
+  nav_staleness_days: 0,
   points: [
     {
       date: "2026-01-01",
@@ -77,7 +79,7 @@ const mockTimeseries: PortfolioTimeseriesResponse = {
 };
 
 describe("PortfolioDashboardView", () => {
-  it("renders live dashboard when data loads successfully", async () => {
+  it("renders live dashboard with monochrome tab icons and synchronized controls", async () => {
     server.use(
       http.get("*/api/v1/investment-accounts", () =>
         HttpResponse.json(mockAccounts),
@@ -92,11 +94,22 @@ describe("PortfolioDashboardView", () => {
 
     renderWithProviders(<PortfolioDashboardView />);
 
-    // Wait for the components to render data
-    expect(await screen.findByText("Performance (TWR vs. Benchmark)")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Performance (TWR vs. Benchmark)"),
+    ).toBeInTheDocument();
     expect(screen.getByText("Valuation & Capital Curve")).toBeInTheDocument();
     expect(screen.getByText("Rolling Period Breakdown")).toBeInTheDocument();
     expect(screen.getByText("Current Value")).toBeInTheDocument();
+    expect(screen.getByText("Invested")).toBeInTheDocument();
+    expect(screen.getByText("Today's P&L (1D)")).toBeInTheDocument();
+
+    // Monochrome outline icons in tabs (no emojis)
+    expect(screen.getByText("Performance & Valuation")).toBeInTheDocument();
+    expect(screen.getByText("Asset Allocation & Drift")).toBeInTheDocument();
+    expect(screen.getByText("Rebalance Desk")).toBeInTheDocument();
+    expect(screen.queryByText("📊")).not.toBeInTheDocument();
+    expect(screen.queryByText("🎯")).not.toBeInTheDocument();
+    expect(screen.queryByText("⚖️")).not.toBeInTheDocument();
   });
 
   it("renders empty state when there are zero timeseries points", async () => {

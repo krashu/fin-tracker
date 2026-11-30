@@ -5,8 +5,7 @@
  *
  * Interactive rebased performance chart showing portfolio Time-Weighted Return (TWR)
  * vs. Benchmark TRI line starting at 100.0 (Index) or 0.0% (Return).
- * Supports rolling period selection ("1M", "3M", "6M", "1Y", "3Y", "5Y", "all"),
- * visual dormant liquidation gap indicators, and detailed tooltips.
+ * Timeframe selection is synchronized via the shared scope bar.
  */
 
 import { useMemo, useState } from "react";
@@ -27,12 +26,11 @@ import {
   ChartTooltip,
   type ChartConfig,
 } from "@/components/ui/chart";
-import { Pill } from "@/components/ui/pill";
 import { formatPercent } from "@/lib/format";
 import {
   filterPointsByPeriod,
+  formatBenchmarkLabel,
   rebaseTimeseriesPoints,
-  ROLLING_PERIODS,
   type RollingPeriod,
 } from "@/lib/investments";
 import type {
@@ -57,7 +55,6 @@ export type PortfolioPerformanceChartProps = {
   periods?: PeriodPerformance[];
   benchmarkName?: string | null;
   selectedPeriod: RollingPeriod;
-  onSelectPeriod: (period: RollingPeriod) => void;
   className?: string;
 };
 
@@ -66,10 +63,10 @@ export function PortfolioPerformanceChart({
   periods,
   benchmarkName = "Benchmark",
   selectedPeriod,
-  onSelectPeriod,
   className,
 }: PortfolioPerformanceChartProps) {
   const [displayMode, setDisplayMode] = useState<"pct" | "base100">("pct");
+  const benchmarkLabel = formatBenchmarkLabel(benchmarkName);
 
   // 1. Filter points for the selected rolling period
   const scopedPoints = useMemo(
@@ -77,10 +74,18 @@ export function PortfolioPerformanceChart({
     [points, selectedPeriod, periods],
   );
 
-  // 2. Rebase portfolio TWR and benchmark to 0.0% or 100.0 index
+  // Identify the anchor point strictly before the period start date (GIPS standard)
+  const anchorPoint = useMemo(() => {
+    if (selectedPeriod === "all" || scopedPoints.length === 0) return null;
+    const firstScopedDate = scopedPoints[0].date;
+    const candidates = points.filter((pt) => pt.date < firstScopedDate);
+    return candidates.length > 0 ? candidates[candidates.length - 1] : null;
+  }, [points, selectedPeriod, scopedPoints]);
+
+  // 2. Rebase portfolio TWR and benchmark to 0.0% or 100.0 index against anchor
   const chartData = useMemo(
-    () => rebaseTimeseriesPoints(scopedPoints, displayMode),
-    [scopedPoints, displayMode],
+    () => rebaseTimeseriesPoints(scopedPoints, displayMode, anchorPoint),
+    [scopedPoints, displayMode, anchorPoint],
   );
 
   // 3. Identify dormant / uninvested intervals for ReferenceArea shading
@@ -106,7 +111,11 @@ export function PortfolioPerformanceChart({
   const hasData = chartData.length > 0;
   const isAllZeroOrSingle =
     chartData.length <= 1 ||
-    chartData.every((pt) => pt.portfolioReturn === 0 && (pt.benchmarkReturn === 0 || pt.benchmarkReturn == null));
+    chartData.every(
+      (pt) =>
+        pt.portfolioReturn === 0 &&
+        (pt.benchmarkReturn === 0 || pt.benchmarkReturn == null),
+    );
 
   // Determine current active period performance summary if available
   const activePeriodMeta = periods?.find((p) => p.period === selectedPeriod);
@@ -124,31 +133,31 @@ export function PortfolioPerformanceChart({
                 variant="outline"
                 size="sm"
                 className={cn(
-                  "font-mono text-[11px]",
+                  "tabular-nums text-[11px]",
                   activePeriodMeta.twr_pct >= 0
                     ? "text-pos border-pos/30 bg-pos/10"
                     : "text-neg border-neg/30 bg-neg/10",
                 )}
               >
-                {activePeriodMeta.twr_pct >= 0 ? "+" : ""}
-                {formatPercent(activePeriodMeta.twr_pct)}
+                {activePeriodMeta.twr_pct >= 0 ? "+" : "−"}
+                {formatPercent(Math.abs(activePeriodMeta.twr_pct), 2)}
               </Badge>
             ) : null}
           </div>
           <p className="text-[12px] text-muted-foreground mt-0.5">
             Unitized Time-Weighted Return stripped of cash-flow distortions vs.{" "}
-            {benchmarkName ?? "Index Fund"}
+            {benchmarkLabel}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center shrink-0">
           {/* Base 100 vs % Return toggle */}
           <div className="flex items-center rounded-lg border border-border p-0.5 bg-muted/40">
             <button
               type="button"
               onClick={() => setDisplayMode("pct")}
               className={cn(
-                "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
                 displayMode === "pct"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -160,7 +169,7 @@ export function PortfolioPerformanceChart({
               type="button"
               onClick={() => setDisplayMode("base100")}
               className={cn(
-                "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors",
+                "rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer",
                 displayMode === "base100"
                   ? "bg-background text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground",
@@ -168,22 +177,6 @@ export function PortfolioPerformanceChart({
             >
               Base 100
             </button>
-          </div>
-
-          {/* Time range selector pills */}
-          <div className="flex items-center gap-1">
-            {ROLLING_PERIODS.map((p) => (
-              <Pill
-                key={p}
-                size="sm"
-                active={selectedPeriod === p}
-                onClick={() => onSelectPeriod(p)}
-                className="cursor-pointer text-[11px] px-2"
-                aria-pressed={selectedPeriod === p}
-              >
-                {p === "all" ? "All" : p}
-              </Pill>
-            ))}
           </div>
         </div>
       </CardHeader>
@@ -246,7 +239,7 @@ export function PortfolioPerformanceChart({
                       ? `${v > 0 ? "+" : ""}${Math.round(v)}%`
                       : `${Math.round(v)}`
                   }
-                  className="text-[10px] font-mono"
+                  className="text-[10px] tabular-nums"
                 />
 
                 {/* Base reference line */}
@@ -279,15 +272,15 @@ export function PortfolioPerformanceChart({
                     const isDormant = !data.isInvested;
 
                     return (
-                      <div className="rounded-lg border border-border bg-card p-2.5 shadow-md text-xs min-w-[210px] space-y-1.5">
-                        <div className="flex items-center justify-between border-b border-border/60 pb-1 font-mono text-[11px] text-muted-foreground">
+                      <div className="rounded-lg border border-border bg-card p-2.5 shadow-md text-xs min-w-[215px] space-y-1.5">
+                        <div className="flex items-center justify-between border-b border-border/60 pb-1 text-[11px] tabular-nums text-muted-foreground">
                           <span>{data.date}</span>
                           {isDormant ? (
-                            <span className="rounded bg-amber-500/10 px-1 py-0.2 text-[10px] text-amber-600 dark:text-amber-400 font-sans">
+                            <span className="rounded bg-amber-500/10 px-1 py-0.2 text-[10px] text-amber-600 dark:text-amber-400">
                               Dormant / Uninvested
                             </span>
                           ) : (
-                            <span className="rounded bg-emerald-500/10 px-1 py-0.2 text-[10px] text-emerald-600 dark:text-emerald-400 font-sans">
+                            <span className="rounded bg-emerald-500/10 px-1 py-0.2 text-[10px] text-emerald-600 dark:text-emerald-400">
                               Active
                             </span>
                           )}
@@ -300,7 +293,7 @@ export function PortfolioPerformanceChart({
                           </span>
                           <span
                             className={cn(
-                              "font-mono font-semibold tabular-nums",
+                              "font-semibold tabular-nums",
                               pReturn > 0
                                 ? "text-pos"
                                 : pReturn < 0
@@ -318,11 +311,11 @@ export function PortfolioPerformanceChart({
                           <div className="flex items-center justify-between">
                             <span className="flex items-center gap-1.5 text-muted-foreground">
                               <span className="size-2 rounded-full bg-amber-500" />
-                              {benchmarkName ?? "Benchmark"}:
+                              {benchmarkLabel}:
                             </span>
                             <span
                               className={cn(
-                                "font-mono font-medium tabular-nums",
+                                "font-medium tabular-nums",
                                 bReturn > 0
                                   ? "text-pos"
                                   : bReturn < 0
@@ -341,7 +334,7 @@ export function PortfolioPerformanceChart({
                           <span>Daily Return:</span>
                           <span
                             className={cn(
-                              "font-mono tabular-nums",
+                              "tabular-nums",
                               dReturn > 0
                                 ? "text-pos"
                                 : dReturn < 0
@@ -372,7 +365,7 @@ export function PortfolioPerformanceChart({
                 {/* Benchmark Line */}
                 <Line
                   dataKey="benchmarkReturn"
-                  name="Benchmark"
+                  name={benchmarkLabel}
                   type="monotone"
                   stroke="var(--color-benchmark)"
                   strokeWidth={1.75}
@@ -383,11 +376,24 @@ export function PortfolioPerformanceChart({
               </LineChart>
             </ChartContainer>
 
+            {/* Bottom Legend matching Valuation & Capital Curve */}
+            <div className="mt-2 flex flex-wrap items-center gap-4 text-[11px] text-muted-foreground">
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block h-0.5 w-3.5 rounded-full bg-primary" />
+                Portfolio
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="inline-block h-0 w-3.5 border-t-2 border-dashed border-[#d97706]" />
+                {benchmarkLabel}
+              </span>
+            </div>
+
             {dormantIntervals.length > 0 ? (
-              <div className="mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
+              <div className="mt-1.5 flex items-center gap-2 text-[11px] text-muted-foreground">
                 <span className="inline-block h-2 w-3 rounded-xs border border-border bg-foreground/10" />
                 <span>
-                  Shaded zones indicate dormant periods (zero active holdings / liquidation gap).
+                  Shaded zones indicate dormant periods (zero active holdings /
+                  liquidation gap).
                 </span>
               </div>
             ) : null}

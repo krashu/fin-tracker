@@ -1,7 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { PortfolioPerformanceChart } from "./portfolio-performance-chart";
-import { renderWithProviders, screen, userEvent } from "@/tests/helpers/test-utils";
-import type { PortfolioTimeseriesPoint, PeriodPerformance } from "@/lib/api/portfolio-timeseries";
+import { renderWithProviders, screen } from "@/tests/helpers/test-utils";
+import type {
+  PortfolioTimeseriesPoint,
+  PeriodPerformance,
+} from "@/lib/api/portfolio-timeseries";
 
 const mockPoints: PortfolioTimeseriesPoint[] = [
   {
@@ -53,52 +56,33 @@ const mockPeriods: PeriodPerformance[] = [
 ];
 
 describe("PortfolioPerformanceChart", () => {
-  it("renders performance chart header and rolling period pills", () => {
-    const handleSelectPeriod = vi.fn();
+  it("renders performance chart header, 2dp TWR badge, mode toggle, and 2-item bottom legend", () => {
     renderWithProviders(
       <PortfolioPerformanceChart
         points={mockPoints}
         periods={mockPeriods}
         benchmarkName="Nifty 50"
         selectedPeriod="1M"
-        onSelectPeriod={handleSelectPeriod}
       />,
       { initialBalanceHidden: false },
     );
 
-    expect(screen.getByText("Performance (TWR vs. Benchmark)")).toBeInTheDocument();
-    expect(screen.getByText(/Nifty 50/)).toBeInTheDocument();
-    expect(screen.getByText("+10.0%")).toBeInTheDocument(); // 1M badge
+    expect(
+      screen.getByText("Performance (TWR vs. Benchmark)"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("+10.00%")).toBeInTheDocument(); // 1M badge in 2dp
 
-    // Rolling period pills
-    expect(screen.getByRole("button", { name: "1M" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "3M" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "1Y" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "All" })).toBeInTheDocument();
+    // 2-item bottom legend
+    expect(screen.getByText("Portfolio")).toBeInTheDocument();
+    expect(screen.getByText("Nifty 50 TRI")).toBeInTheDocument();
 
     // Mode toggle buttons
-    expect(screen.getByRole("button", { name: "% Return" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Base 100" })).toBeInTheDocument();
-  });
-
-  it("calls onSelectPeriod when another period pill is clicked", async () => {
-    const user = userEvent.setup();
-    const handleSelectPeriod = vi.fn();
-
-    renderWithProviders(
-      <PortfolioPerformanceChart
-        points={mockPoints}
-        periods={mockPeriods}
-        benchmarkName="Nifty 50"
-        selectedPeriod="1M"
-        onSelectPeriod={handleSelectPeriod}
-      />,
-    );
-
-    const yearButton = screen.getByRole("button", { name: "1Y" });
-    await user.click(yearButton);
-
-    expect(handleSelectPeriod).toHaveBeenCalledWith("1Y");
+    expect(
+      screen.getByRole("button", { name: "% Return" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Base 100" }),
+    ).toBeInTheDocument();
   });
 
   it("renders dormant interval notice when dormant gap exists", () => {
@@ -108,7 +92,6 @@ describe("PortfolioPerformanceChart", () => {
         periods={mockPeriods}
         benchmarkName="Nifty 50"
         selectedPeriod="all"
-        onSelectPeriod={vi.fn()}
       />,
     );
 
@@ -124,7 +107,6 @@ describe("PortfolioPerformanceChart", () => {
         periods={[]}
         benchmarkName="Nifty 50"
         selectedPeriod="all"
-        onSelectPeriod={vi.fn()}
       />,
     );
 

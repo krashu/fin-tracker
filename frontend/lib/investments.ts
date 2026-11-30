@@ -4,6 +4,7 @@ import type {
   InstrumentRead,
   InvestmentTransactionType,
 } from "@/lib/api/client";
+import type { InvestmentAccountType } from "@/lib/types/investment-accounts";
 import type {
   PortfolioTimeseriesPoint,
   PeriodPerformance,
@@ -93,6 +94,7 @@ export const ENTRY_MODE_LABELS: Record<EntryMode, string> = {
 };
 
 export const ROLLING_PERIODS = [
+  "FYTD",
   "1M",
   "3M",
   "6M",
@@ -105,6 +107,7 @@ export const ROLLING_PERIODS = [
 export type RollingPeriod = (typeof ROLLING_PERIODS)[number];
 
 export const ROLLING_PERIOD_LABELS: Record<RollingPeriod, string> = {
+  FYTD: "FYTD",
   "1M": "1M",
   "3M": "3M",
   "6M": "6M",
@@ -113,6 +116,94 @@ export const ROLLING_PERIOD_LABELS: Record<RollingPeriod, string> = {
   "5Y": "5Y",
   all: "All",
 };
+
+export const ACCOUNT_TYPE_BADGE_LABELS: Record<InvestmentAccountType, string> = {
+  demat: "Demat",
+  mf_folio: "MF",
+  us_broker: "US",
+  bank_fd: "FD",
+  nps: "NPS",
+  manual: "Manual",
+};
+
+/** Ensure post-expense growth index fund benchmarks explicitly show "TRI". */
+export function formatBenchmarkLabel(name?: string | null): string {
+  const trimmed = name?.trim();
+  if (!trimmed || trimmed === "Benchmark") return "Benchmark";
+  if (/\bTRI\b/i.test(trimmed)) return trimmed;
+  return `${trimmed} TRI`;
+}
+
+export type OneDayChange = {
+  changePaise: number;
+  changePct: number | null;
+  date: string;
+  prevDate: string;
+};
+
+/** Cashflow-stripped 1-day market change:
+ * `(V_t - V_{t-1}) - (NetInvested_t - NetInvested_{t-1})`.
+ * Returns null if fewer than 2 points exist. */
+export function computeOneDayChange(
+  points: PortfolioTimeseriesPoint[],
+): OneDayChange | null {
+  if (points.length < 2) return null;
+  const curr = points[points.length - 1];
+  const prev = points[points.length - 2];
+  const netFlowPaise =
+    curr.invested_capital_paise - prev.invested_capital_paise;
+  const changePaise =
+    curr.portfolio_value_paise - prev.portfolio_value_paise - netFlowPaise;
+  const denom = prev.portfolio_value_paise + Math.max(0, netFlowPaise);
+  const changePct = denom > 0 ? changePaise / denom : null;
+  return {
+    changePaise,
+    changePct,
+    date: curr.date,
+    prevDate: prev.date,
+  };
+}
+
+/** Generate scope honesty note when portfolio/account mixes debt, gold, or US equity
+ * against a domestic equity benchmark. */
+export function getScopeAssetNotes(
+  assetClasses: string[],
+  benchmarkLabel: string,
+): string[] {
+  if (assetClasses.length === 0) return [];
+  const hasIndianEquity = assetClasses.some(
+    (c) => c === "indian_equity" || c === "indian_mf",
+  );
+  const hasUs = assetClasses.some((c) => c === "us_equity" || c === "us_etf");
+  const hasDebtOrAlt = assetClasses.some(
+    (c) =>
+      c === "fd" ||
+      c === "bond" ||
+      c === "nps" ||
+      c === "gold" ||
+      c === "other",
+  );
+  const labelList = assetClasses
+    .map((c) => ASSET_CLASS_LABELS[c as AssetClass] ?? c)
+    .join(", ");
+
+  if (hasIndianEquity && (hasUs || hasDebtOrAlt)) {
+    return [
+      `Multi-asset scope (${labelList}) — ${benchmarkLabel} is a domestic equity yardstick.`,
+    ];
+  }
+  if (!hasIndianEquity && hasUs) {
+    return [
+      `USD holdings converted to INR at historical & latest USD→INR rates; compared against ${benchmarkLabel} (INR).`,
+    ];
+  }
+  if (!hasIndianEquity && hasDebtOrAlt) {
+    return [
+      `Non-equity / fixed-income scope (${labelList}) compared against an equity benchmark (${benchmarkLabel}).`,
+    ];
+  }
+  return [];
+}
 
 export type RebasedTimeseriesPoint = {
   date: string;
@@ -128,25 +219,59 @@ export type RebasedTimeseriesPoint = {
 export function rebaseTimeseriesPoints(
   points: PortfolioTimeseriesPoint[],
   mode: "pct" | "base100" = "pct",
+  anchorPoint?: PortfolioTimeseriesPoint | null,
 ): RebasedTimeseriesPoint[] {
   if (points.length === 0) return [];
 
-  const baseTwrMicros = points[0].twr_index_micros;
-  let cumBenchmarkFactor = 1.0;
+  const baseTwrMicros =
+    anchorPoint != null
+      ? anchorPoint.twr_index_micros
+      : points[0].twr_index_micros;
 
-  return points.map((p, idx) => {
+  let cumBenchmarkFactor = 1.0;
+  let lastBenchmarkVal =
+    anchorPoint?.benchmark_value_paise != null
+      ? anchorPoint.benchmark_value_paise
+      : points[0].benchmark_value_paise;
+
+  const result: RebasedTimeseriesPoint[] = [];
+
+  // If anchorPoint is provided, prepend an initial 0.0% / 100.0 baseline point
+  if (anchorPoint != null) {
+    result.push({
+      date: anchorPoint.date,
+      portfolioReturn: mode === "pct" ? 0 : 100,
+      benchmarkReturn:
+        anchorPoint.benchmark_value_paise != null
+          ? mode === "pct"
+            ? 0
+            : 100
+          : null,
+      portfolioValuePaise: anchorPoint.portfolio_value_paise,
+      investedCapitalPaise: anchorPoint.invested_capital_paise,
+      benchmarkValuePaise: anchorPoint.benchmark_value_paise,
+      dailyReturn: 0,
+      isInvested: anchorPoint.is_invested,
+    });
+  }
+
+  points.forEach((p, idx) => {
     const pFactor =
       baseTwrMicros > 0 ? p.twr_index_micros / baseTwrMicros : 1.0;
     const portfolioReturn =
       mode === "pct" ? (pFactor - 1.0) * 100 : pFactor * 100;
 
     let benchmarkReturn: number | null = null;
-    if (idx > 0 && p.benchmark_value_paise != null) {
-      const prevB = points[idx - 1].benchmark_value_paise;
-      const currB = p.benchmark_value_paise;
-      const cashflow = p.net_cashflow_paise;
-      if (prevB != null && prevB > 0) {
-        const stepFactor = Math.max(0, (currB - cashflow) / prevB);
+    if (anchorPoint != null || idx > 0) {
+      if (
+        lastBenchmarkVal != null &&
+        lastBenchmarkVal > 0 &&
+        p.benchmark_value_paise != null
+      ) {
+        const stepFactor = Math.max(
+          0,
+          (p.benchmark_value_paise - p.net_cashflow_paise) / lastBenchmarkVal,
+        );
         cumBenchmarkFactor *= stepFactor;
       }
     }
@@ -156,9 +281,10 @@ export function rebaseTimeseriesPoints(
         mode === "pct"
           ? (cumBenchmarkFactor - 1.0) * 100
           : cumBenchmarkFactor * 100;
+      lastBenchmarkVal = p.benchmark_value_paise;
     }
 
-    return {
+    result.push({
       date: p.date,
       portfolioReturn: Math.round(portfolioReturn * 100) / 100,
       benchmarkReturn:
@@ -170,8 +296,10 @@ export function rebaseTimeseriesPoints(
       benchmarkValuePaise: p.benchmark_value_paise,
       dailyReturn: p.daily_return,
       isInvested: p.is_invested,
-    };
+    });
   });
+
+  return result;
 }
 
 export function filterPointsByPeriod(
@@ -189,6 +317,18 @@ export function filterPointsByPeriod(
   }
 
   const lastPoint = points[points.length - 1];
+  if (period === "FYTD") {
+    const [yearStr, monthStr] = lastPoint.date.split("-");
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+    if (Number.isFinite(year) && Number.isFinite(month)) {
+      const fyStartYear = month >= 4 ? year : year - 1;
+      const fyStartStr = `${fyStartYear}-04-01`;
+      const filtered = points.filter((pt) => pt.date >= fyStartStr);
+      return filtered.length > 0 ? filtered : points;
+    }
+  }
+
   const lastDate = new Date(lastPoint.date);
   const targetDate = new Date(lastDate);
 
