@@ -177,7 +177,7 @@ Full playbook, including dependency updates: [docs/LOCAL_SETUP.md](docs/LOCAL_SE
 
 ### Prerequisites
 - **Python 3.14** + **uv** ([astral.sh/uv](https://docs.astral.sh/uv/))
-- **Node 26** (pinned in [`.nvmrc`](.nvmrc)) + **pnpm 11** (`npm install -g pnpm@11.21.0`)
+- **Node 26** (pinned in [`.nvmrc`](.nvmrc)) + **pnpm 11** (`npm install -g pnpm@11.29.0`)
 - *(Optional)* **make**
 
 ### 1. Backend Setup
@@ -283,7 +283,7 @@ The `*_TEST_PWD` variables in `.env.example` only supply passwords for your own 
 - **`uv sync` fails with TLS / certificate errors**: Force the public PyPI index: `UV_INDEX= uv sync`.
 - **VS Code shows missing Python imports**: Press `Ctrl+Shift+P` → "Python: Select Interpreter" → choose `backend/.venv/Scripts/python.exe`.
 - **`pnpm: command not found` on Windows**: Ensure `%APPDATA%\npm` is added to your user PATH: `setx PATH "%PATH%;%APPDATA%\npm"`.
-- **`pnpm install` postinstall script errors**: `frontend/pnpm-workspace.yaml` is configured to build `sharp` and `unrs-resolver`. If shims break on Windows, run `corepack pnpm install --force`.
+- **`pnpm install` postinstall script errors**: `frontend/pnpm-workspace.yaml` is configured to build `sharp` and `unrs-resolver`. If shims break on Windows, run `pnpm install --force`.
 - **Corporate TLS Proxy / Zscaler**: Price feeds fail with `CERTIFICATE_VERIFY_FAILED` behind a TLS-inspecting proxy. See [frontend/certs/README.md](frontend/certs/README.md) for the `ca-bundle` automatic merge workflow (`make backend` applies it).
 - **Backend fails to open SQLite on native Linux**: The container runs as uid `10001`; run `mkdir -p data && sudo chown -R 10001:10001 data`.
 - **Login returns 403 from another device**: Add that device's origin (for example `http://192.168.1.42:8080`) to `CORS_ALLOWED_ORIGINS` in `.env`, then restart the stack.

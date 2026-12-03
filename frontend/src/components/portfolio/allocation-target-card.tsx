@@ -482,6 +482,53 @@ function BucketComparisonRow({ bucket }: { bucket: BucketDriftRead }) {
 }
 
 /**
+ * Controlled percentage input backed by integer basis points.
+ * Keeps the raw text while focused so clearing or typing decimals does not snap
+ * back to `.toFixed(1)` mid-keystroke.
+ */
+function BpsPercentInput({
+  ariaLabel,
+  bps,
+  fallbackBps,
+  min,
+  max,
+  step,
+  onChangeBps,
+  className,
+}: {
+  ariaLabel: string;
+  bps: number;
+  fallbackBps: number;
+  min: string;
+  max: string;
+  step: string;
+  onChangeBps: (nextBps: number) => void;
+  className: string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+
+  return (
+    <input
+      aria-label={ariaLabel}
+      type="number"
+      min={min}
+      max={max}
+      step={step}
+      value={draft ?? (bps / 100).toFixed(1)}
+      onFocus={() => setDraft((bps / 100).toFixed(1))}
+      onBlur={() => setDraft(null)}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const val = parseFloat(raw);
+        onChangeBps(Number.isFinite(val) && (fallbackBps === 0 || val > 0) ? Math.round(val * 100) : fallbackBps);
+      }}
+      className={className}
+    />
+  );
+}
+
+/**
  * Modal to configure target allocation weights with presets and sum = 100% guard.
  */
 function TargetAllocationConfigModal({
@@ -497,6 +544,7 @@ function TargetAllocationConfigModal({
   accountId: number | null;
   existingTargets: AllocationTargetCreate[];
 }) {
+  const [inputResetKey, setInputResetKey] = useState(0);
   const [targets, setTargets] = useState<AllocationTargetCreate[]>(() => {
     if (existingTargets.length > 0) {
       return existingTargets.map((t) => ({
@@ -525,6 +573,7 @@ function TargetAllocationConfigModal({
         account_id: scope === "account" ? accountId : null,
       })),
     );
+    setInputResetKey((k) => k + 1);
   };
 
   const handleAddTarget = () => {
@@ -541,6 +590,7 @@ function TargetAllocationConfigModal({
 
   const handleRemoveTarget = (index: number) => {
     setTargets((prev) => prev.filter((_, idx) => idx !== index));
+    setInputResetKey((k) => k + 1);
   };
 
   const handleUpdateTarget = (index: number, update: Partial<AllocationTargetCreate>) => {
@@ -620,7 +670,7 @@ function TargetAllocationConfigModal({
               </Button>
             </div>
 
-            <div className="flex flex-col gap-2">
+            <div key={inputResetKey} className="flex flex-col gap-2">
               {targets.map((t, idx) => (
                 <div
                   key={idx}
@@ -644,17 +694,14 @@ function TargetAllocationConfigModal({
 
                   {/* Target Weight % Input */}
                   <div className="flex items-center gap-1">
-                    <input
-                      aria-label="Target Weight Percentage"
-                      type="number"
+                    <BpsPercentInput
+                      ariaLabel="Target Weight Percentage"
+                      bps={t.target_bps}
+                      fallbackBps={0}
                       min="0"
                       max="100"
                       step="0.5"
-                      value={(t.target_bps / 100).toFixed(1)}
-                      onChange={(e) => {
-                        const val = parseFloat(e.target.value) || 0;
-                        handleUpdateTarget(idx, { target_bps: Math.round(val * 100) });
-                      }}
+                      onChangeBps={(nextBps) => handleUpdateTarget(idx, { target_bps: nextBps })}
                       className="h-8 w-16 rounded border border-input bg-card px-1.5 text-right text-xs font-semibold text-foreground focus:border-ring focus:outline-none"
                     />
                     <span className="text-xs font-medium text-muted-foreground">%</span>
@@ -663,17 +710,16 @@ function TargetAllocationConfigModal({
                   {/* Tolerance Threshold Input */}
                   <div className="flex items-center gap-1" title="Tolerance threshold (default 5.0%)">
                     <span className="text-[10px] text-muted-foreground">±</span>
-                    <input
-                      aria-label="Tolerance Band Percentage"
-                      type="number"
+                    <BpsPercentInput
+                      ariaLabel="Tolerance Band Percentage"
+                      bps={t.rebalance_threshold_bps ?? 500}
+                      fallbackBps={500}
                       min="0.5"
                       max="20"
                       step="0.5"
-                      value={((t.rebalance_threshold_bps ?? 500) / 100).toFixed(1)}
-                      onChange={(e) => {
-                        const val = parseFloat(e.target.value) || 5;
-                        handleUpdateTarget(idx, { rebalance_threshold_bps: Math.round(val * 100) });
-                      }}
+                      onChangeBps={(nextBps) =>
+                        handleUpdateTarget(idx, { rebalance_threshold_bps: nextBps })
+                      }
                       className="h-8 w-14 rounded border border-input bg-card px-1 text-right text-xs font-medium text-muted-foreground focus:border-ring focus:outline-none"
                     />
                     <span className="text-xs font-medium text-muted-foreground">%</span>
