@@ -19,7 +19,7 @@ Pinning policy comes from [PRD.md § Maintenance posture](../PRD.md):
 ### Prerequisites
 
 - **Python 3.14** + **uv**
-- **Node 24** (pinned in [`.nvmrc`](../.nvmrc) → `24.18.0`) + **pnpm 11** (via Corepack, below)
+- **Node 26** (pinned in [`.nvmrc`](../.nvmrc) → `26.14.0`) + **pnpm 11** (`11.29.0`, pinned in `frontend/package.json` `packageManager`)
 - *(Optional)* **make**
 
 ### Install the toolchain (Windows / winget)
@@ -31,26 +31,24 @@ winget install astral-sh.uv
 # Node (current LTS)
 winget install OpenJS.NodeJS.LTS
 
+# pnpm (Corepack was unbundled in Node 25+)
+npm install -g pnpm@11.29.0
+
 # make (optional)
 winget install ezwinports.make
 ```
 
 Restart the shell (or `winget`-installed tools may not be on `PATH` yet) and verify:
-`uv --version`, `node --version`, `make --version`.
+`uv --version`, `node --version`, `pnpm --version`, `make --version`.
 
-**pnpm is *not* a separate install** — it ships with Node and is managed by **Corepack**
-(see the frontend step below), which reads the exact version from `package.json`'s
-`packageManager` field. Don't `winget install pnpm.pnpm` — a standalone pnpm fights
-Corepack's version pinning.
-
-> **Node version note:** `OpenJS.NodeJS.LTS` installs the current LTS (Node 24) — the major
-> [`.nvmrc`](../.nvmrc) and CI target (`24.18.1`), so you're on the right line. If you want
-> the exact patch, or juggle other projects on different Node majors, use **fnm** instead —
-> `winget install Schniz.fnm`, then from a dir with `.nvmrc` run `fnm use --install-if-missing`.
+> **Node version note:** `OpenJS.NodeJS.LTS` installs the current LTS line (`Node 26` — matching
+> [`.nvmrc`](../.nvmrc) and CI). If you want the exact patch, or juggle other projects on
+> different Node majors, use **fnm** instead — `winget install Schniz.fnm`, then from a dir
+> with `.nvmrc` run `fnm use --install-if-missing`.
 
 **Other platforms:** uv → `pip install uv` or [astral.sh/uv](https://docs.astral.sh/uv/);
-Node 24 → [fnm](https://github.com/Schniz/fnm) / nvm honoring `.nvmrc`; make → native on
-Linux/macOS (`brew install make` if needed).
+Node 26 → [fnm](https://github.com/Schniz/fnm) / nvm honoring `.nvmrc`; pnpm → `npm install -g pnpm@11.29.0`;
+make → native on Linux/macOS (`brew install make` if needed).
 
 ### Backend (one terminal)
 
@@ -102,21 +100,19 @@ window (`Ctrl+Shift+P` → "Developer: Reload Window").
 
 ### Frontend (second terminal)
 
-Prefer **Corepack** (bundled with Node) over a global `npm install -g pnpm` — it reads the
-exact version from `package.json`'s `packageManager` field, so everyone runs the same pnpm:
+Install `pnpm` matching `packageManager` in `frontend/package.json` (`11.29.0` — pnpm automatically switches to the `packageManager` version when `managePackageManagerVersions` is active):
 
 ```bash
-corepack enable
-corepack prepare pnpm@11.21.0 --activate   # matches packageManager in frontend/package.json
+npm install -g pnpm@11.29.0   # matches packageManager in frontend/package.json
 cd frontend
 pnpm install
-pnpm dev                                    # http://localhost:3000
+pnpm dev                      # http://localhost:3000
 ```
 
-> **Windows PATH note:** if you used `npm install -g pnpm` instead, `%APPDATA%\npm` may not
-> be on PATH in bash/git-bash. Add it from PowerShell (no admin): `setx PATH "%PATH%;%APPDATA%\npm"`,
+> **Windows PATH note:** `%APPDATA%\npm` may not be on PATH in bash/git-bash after
+> `npm install -g pnpm`. Add it from PowerShell (no admin): `setx PATH "%PATH%;%APPDATA%\npm"`,
 > then reopen the shell. See the README [Troubleshooting](../README.md#troubleshooting) section
-> for the `'sh' is not recognized` shim issue (`corepack pnpm install --force`).
+> for the `'sh' is not recognized` shim issue (`pnpm install --force`).
 
 ### Install the pre-commit gate (once)
 
@@ -144,22 +140,21 @@ make test         # pytest + coverage
 
 ## 2. Updating pnpm itself
 
-pnpm's version is pinned in `frontend/package.json` → `"packageManager": "pnpm@<x.y.z>"`.
-Corepack reads that field, so bumping the version there is what actually changes the pnpm
-everyone uses.
+pnpm's version is pinned in `frontend/package.json` → `"packageManager": "pnpm@<x.y.z>+sha512.<hex>"`
+and mirrored in `frontend/Dockerfile`. Updating `packageManager` lets pnpm (or `npm install -g pnpm@<new-version>`)
+switch cleanly:
 
 ```bash
 cd frontend
 pnpm --version                     # current
 npm view pnpm version              # latest published
 
-# 1. Edit packageManager in package.json to the new version, then:
-corepack prepare pnpm@<new-version> --activate
+# 1. Edit packageManager in package.json (and frontend/Dockerfile) to the new version, then:
+npm install -g pnpm@<new-version>
 pnpm --version                     # confirm it flipped
 ```
 
-`frontend/package.json` is the only place the version is pinned; keep the prose copies in
-sync when you bump it (`README.md` Quickstart, this doc's Corepack command).
+Keep the prose copies in sync when you bump it (`README.md` Quickstart, this doc, and `frontend/Dockerfile`).
 
 ---
 
@@ -185,9 +180,9 @@ pnpm outdated
 
 Two recurring gotchas:
 
-- **`@types/node` tracks the Node *runtime*, not "latest".** Node is pinned to 24.x
-  (`.nvmrc`), so pin `@types/node` to the latest **24.x** — not the newest published major —
-  or types drift from the runtime. Find it with `npm view "@types/node@24" version`.
+- **`@types/node` tracks the Node *runtime*, not "latest".** Node is pinned to 26.x
+  (`.nvmrc`), so pin `@types/node` to the latest **26.x** — not the newest published major —
+  or types drift from the runtime. Find it with `npm view "@types/node@26" version`.
 - **`eslint-config-next`** must move in lockstep with `next` (same version), and it gates
   which major of `eslint` is supported.
 

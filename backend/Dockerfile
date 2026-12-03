@@ -29,11 +29,11 @@ WORKDIR /app
 # Layer 1 — dependencies only, cached until pyproject.toml / uv.lock change.
 # --no-install-project: the app itself isn't installed here, just its deps.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project
 
 # Layer 2 — application source (+ alembic tree), then finalize the venv.
 COPY . .
-RUN uv sync --frozen --no-dev
+RUN uv sync --locked --no-dev
 
 # ---- run: lean runtime — no uv binary, no download cache -----------------------
 FROM python:3.14-slim-bookworm AS run

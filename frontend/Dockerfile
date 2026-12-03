@@ -1,5 +1,5 @@
-# fin-tracker frontend — Next.js 16 (App Router), Node 26 (build 26.7.0, run 26.x),
-# pnpm (11.21.0, resolved from package.json's `packageManager`).
+# fin-tracker frontend — Next.js 16 (App Router), Node 26 (build 26.14.0, run 26.x),
+# pnpm (11.29.0, resolved from package.json's `packageManager`).
 #
 # The Node major matches the rest of the repo — .nvmrc (26.13.0),
 # .github/workflows/ci.yml (node-version-file: .nvmrc), PRD §Production-grade essentials
@@ -36,9 +36,9 @@
 # on ANY network. Additionally, any *.crt dropped into ./certs/ (gitignored) is added
 # to the store, so the build also works behind a corporate TLS-inspection proxy
 # (e.g. Zscaler) whose root CA isn't publicly trusted. Empty certs/ = plain build.
-FROM node:26.7.0-trixie-slim AS base
+FROM node:26.14.0-trixie-slim AS base
 ENV PNPM_HOME=/pnpm PATH=/pnpm:$PATH
-RUN npm install -g pnpm@11.21.0
+RUN npm install -g pnpm@11.29.0
 COPY certs/ /tmp/corp-certs/
 RUN set -eux; \
     apt-get update; \
@@ -68,6 +68,7 @@ FROM base AS build
 COPY --from=deps /app/node_modules ./node_modules
 ARG NEXT_PUBLIC_API_BASE_URL=http://localhost:8000/api/v1
 ENV NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL
+ENV NEXT_OUTPUT_MODE=standalone
 COPY . .
 RUN pnpm build
 
@@ -80,7 +81,7 @@ EXPOSE 3000
 CMD ["pnpm", "dev"]
 
 # ---- run: lean production runtime (distroless) ---------------------------------
-# distroless nodejs24-debian13 shares the SAME trixie base as the `build` stage where
+# distroless nodejs26-debian13 shares the SAME trixie base as the `build` stage where
 # Next traced sharp-linux-x64, so its glibc/libstdc++/libgcc match by construction — the
 # native addon stays loadable (and is never invoked anyway; the app uses no next/image, so
 # sharp is require()d lazily only on a /_next/image hit that never happens). No shell/apt/
