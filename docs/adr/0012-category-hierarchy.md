@@ -62,7 +62,17 @@ except by whole-user teardown.
    surfaces, so one hex serves both themes; a stack ordered by spend rank can put non-neighbours side by
    side and relies on its legend, labels and table view, as the root level does. Archiving never
    repaints a family; reparenting or promoting a subcategory shifts every later inheriting sibling of the
-   family it leaves and the family it joins. — *Enforced by*: service + seed + CHECK ·
+   family it leaves and the family it joins.
+   The same 1-hop rule governs `nature` (`fixed | variable | excluded` on `spend`; `NULL | excluded` on
+   `income`) and `icon` (a curated slug from `CATEGORY_ICON_SLUGS` in `app/services/category_icons.py`):
+   every `spend` root carries an explicit `nature` (`ck_categories_spend_root_nature`; omitting it on
+   create defaults to `"variable"`, and explicit `null` is a `422`), while `income` rows allow only
+   `NULL` (earned income) or `"excluded"` (`ck_categories_income_nature`). Subcategories leave
+   `nature=NULL` and `icon=NULL` to inherit 1-hop from their parent, or override explicitly (e.g.
+   `"Parents & Family"` overrides `nature="fixed"`). Promoting a subcategory (`parent_id: null`)
+   materializes the former parent's `effective_nature` (for `spend`) and `display_icon` alongside
+   its root colour. Reads carry server-resolved `effective_nature` and `display_icon` (falling back
+   to `"tag"` if unset). — *Enforced by*: service + seed + CHECK ·
    *Locked by*: `tests/api/test_categories.py::test_create_root_without_color_gets_the_least_used_slot_of_its_kind`,
    `::test_root_color_cannot_be_null_422`, `::test_promoting_an_inheriting_subcategory_assigns_a_root_color`,
    `::test_promoting_with_an_explicit_null_color_422`, `::test_list_carries_the_server_resolved_display_color`,
@@ -81,7 +91,11 @@ except by whole-user teardown.
    "creates a new root category and invalidates caches", "creates a subcategory under an existing parent"
 8. **Each kind's [fallback category](../../GLOSSARY.md#categories) "Other" is an unarchivable root.**
    Archiving it, or giving it a parent, is a 422, so the fallback always exists. Renaming it is a 422
-   too, because the import fallback finds it by name and kind. — *Enforced by*: service ·
+   too, because the import fallback finds it by name and kind. Its `nature` is also locked (`"variable"`
+   on `spend`, `NULL` on `income`; `422` otherwise). User-facing `"Investments & Savings"`
+   (`role="investment_transfer"`, replacing retired `"system:investment_transfer"`) defaults to
+   `nature="excluded"` so linked investment outflows stay out of Living Spend while remaining
+   browseable and subcategorizable (`nature=NULL` children inherit `"excluded"` and the role). — *Enforced by*: service ·
    *Locked by*: `tests/api/test_categories.py::test_fallback_category_cannot_be_archived_or_parented`,
    `tests/test_migration_parity.py::test_fallback_migration_leaves_one_active_root_other_per_kind`
 9. **[Archive](../../GLOSSARY.md#categories) is soft, one-way, and cascades one level forward, with no
@@ -110,7 +124,9 @@ except by whole-user teardown.
    *Locked by*: `tests/services/test_backup.py::test_backup_restore_hierarchical_categories_roundtrip`,
    `::test_backup_with_a_3_level_category_chain_flattens_the_grandchild_with_a_warning`
 14. **The default taxonomy is written down only in `provisioning.py`** (plus each migration's frozen
-   copy). The PRD points there; tests that assert the taxonomy read those constants. — *Enforced by*:
+   copy), including `_SPEND_ROOT_META`, `_INCOME_ROOT_META`, and child nature overrides alongside
+   `_DEFAULT_SPEND_TAXONOMY` and the flat `_DEFAULT_INCOME_TAXONOMY`. The PRD points there; tests
+   that assert the taxonomy read those constants. — *Enforced by*:
    convention · *Locked by*: `tests/test_migration_parity.py::test_provisioning_matches_migration_seed`
 
 ## Out of bounds
@@ -176,3 +192,4 @@ Lightness-only sibling shades cannot be told apart: the dark-mode lightness band
 - 2026-11-17 — Rule 7 rewritten: every root has a colour (CHECK ck_categories_root_has_color; the server assigns the least-used palette slot of the root's kind; null on a root is a 422), reads carry a server-resolved display_color, and the stacked trend drilldown rotates the palette from the parent's slot instead of lightness-only shades. Palette neighbours clear the dataviz floor; a rank-ordered stack relies on its legend, labels and table view.
 - 2026-11-17 — The seeded spend subcategory "Credit Card Payments" is retired: provisioning drops it and migration `0047_retire_card_bill_category` archives every user's seeded row, so no default category files a card bill as spend (ADR-0002 rule 7b). Rows already in it keep it; tag rules pointing at it stop prefilling (ADR-0004 rule 8).
 - 2026-11-20 — The default spend taxonomy is streamlined from 64 categories down to a lean core of 11 parents (9 core spend + Cashback rebate + Other fallback) with 1–2 clean subcategories each. Obsolete duplicate and micro-subcategories are consolidated and archived via migration `0049_streamline_category_taxonomy`, safely reassigning existing transactions and updating the merchant seed dictionary. Search ranking in `CategorySelector` prioritizes exact matches ahead of tree navigation.
+- 2026-12-01 — Amended rules 7, 8, and 14 (`0055_category_nature_icon_and_taxonomy`): added 1-hop inherited `nature` (`fixed | variable | excluded` on `spend`, `NULL | excluded` on `income`, enforced by `ck_categories_spend_root_nature` and `ck_categories_income_nature`) and `icon` (`display_icon`), promoted/flattened `"Income ->"` into 8 flat income roots (adding `Redemptions & Maturities` with `nature="excluded"`), retired `"system:investment_transfer"` into `"Investments & Savings"` (`nature="excluded"`), expanded spend roots to 13 roots + 29 subcategories, and added non-destructive category merge (`POST /api/v1/categories/{id}/merge`).

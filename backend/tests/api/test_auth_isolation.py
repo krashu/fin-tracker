@@ -417,7 +417,9 @@ def test_merchant_tags_do_not_leak_across_users(
     other = User(id=_OTHER_USER_ID)
     session.add(other)
     session.commit()
-    other_category = Category(color="#2a78d6", user_id=other.id, name="Food", kind="spend")
+    other_category = Category(
+        color="#2a78d6", user_id=other.id, name="Food", kind="spend", nature="variable"
+    )
     session.add(other_category)
     session.commit()
     session.add(
@@ -444,7 +446,9 @@ def test_category_parent_cannot_point_at_another_users_category(
     other = User(id=_OTHER_USER_ID)
     session.add(other)
     session.commit()
-    their_parent = Category(color="#2a78d6", user_id=other.id, name="Theirs", kind="spend")
+    their_parent = Category(
+        color="#2a78d6", user_id=other.id, name="Theirs", kind="spend", nature="variable"
+    )
     session.add(their_parent)
     session.commit()
 

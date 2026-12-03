@@ -236,17 +236,15 @@ def test_provision_default_categories_creates_two_level_tree(session: Session, u
     parents = [c for c in cats if c.parent_id is None]
     children = [c for c in cats if c.parent_id is not None]
 
-    expected_parent_names = (
-        {name for name, _, _ in _DEFAULT_SPEND_TAXONOMY}
-        | {name for name, _, _ in _DEFAULT_INCOME_TAXONOMY}
-        | {"system:investment_transfer"}
-    )
+    expected_parent_names = {name for name, _, _ in _DEFAULT_SPEND_TAXONOMY} | {
+        name for name, _, _ in _DEFAULT_INCOME_TAXONOMY
+    }
     expected_child_names = {sub for _, _, subs in _DEFAULT_SPEND_TAXONOMY for sub in subs} | {
         sub for _, _, subs in _DEFAULT_INCOME_TAXONOMY for sub in subs
     }
 
     assert {c.name for c in parents} == expected_parent_names
-    assert len(parents) == len(_DEFAULT_SPEND_TAXONOMY) + len(_DEFAULT_INCOME_TAXONOMY) + 1
+    assert len(parents) == len(_DEFAULT_SPEND_TAXONOMY) + len(_DEFAULT_INCOME_TAXONOMY)
     assert {c.name for c in children} == expected_child_names
     assert len(children) == len(expected_child_names)
 
@@ -256,3 +254,11 @@ def test_provision_default_categories_creates_two_level_tree(session: Session, u
         assert child.parent_id in parent_ids
         parent = parent_ids[child.parent_id]
         assert child.kind == parent.kind
+        assert child.icon is None
+
+    by_name = {(c.name, c.kind): c for c in cats}
+    assert by_name[("Investments & Savings", "spend")].nature == "excluded"
+    assert by_name[("Taxes & Prepayments", "spend")].nature == "excluded"
+    assert by_name[("Parents & Family", "spend")].nature == "fixed"
+    assert by_name[("Redemptions & Maturities", "income")].nature == "excluded"
+    assert by_name[("Salary & Bonus", "income")].nature is None

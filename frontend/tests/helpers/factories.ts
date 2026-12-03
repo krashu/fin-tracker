@@ -35,17 +35,33 @@ export function buildAccount(overrides: Partial<AccountRead> = {}): AccountRead 
 
 export function buildCategory(overrides: Partial<CategoryRead> = {}): CategoryRead {
   const id = overrides.id ?? nextId();
-  const color = "color" in overrides ? (overrides.color ?? null) : "#3b82f6";
+  const kind = overrides.kind ?? "spend";
+  const parentId = overrides.parent_id ?? null;
+  const color = "color" in overrides ? (overrides.color ?? null) : parentId == null ? "#3b82f6" : null;
+  const nature =
+    "nature" in overrides
+      ? (overrides.nature ?? null)
+      : kind === "spend" && parentId == null
+        ? "variable"
+        : null;
+  const icon = "icon" in overrides ? (overrides.icon ?? null) : parentId == null ? "tag" : null;
   return {
     id,
     name: `Category ${id}`,
-    kind: "spend",
+    kind,
     is_seeded: false,
     archived_at: null,
     color,
     display_color: color ?? "#3b82f6",
-    parent_id: null,
+    parent_id: parentId,
     role: null,
+    nature,
+    effective_nature:
+      "effective_nature" in overrides
+        ? (overrides.effective_nature ?? null)
+        : (nature ?? (kind === "spend" ? "variable" : null)),
+    icon,
+    display_icon: icon ?? "tag",
     ...overrides,
   };
 }

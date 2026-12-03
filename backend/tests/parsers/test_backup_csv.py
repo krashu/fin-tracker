@@ -73,6 +73,56 @@ def test_parses_a_valid_backup() -> None:
     assert txn.category_kind == "spend"
 
 
+def test_backup_v4_parses_nature_and_icon_and_reverts_invalid_values() -> None:
+    from app.parsers.backup_csv import BACKUP_FORMAT_VERSION
+
+    assert BACKUP_FORMAT_VERSION == 4
+    assert "nature" in CATEGORY_COLUMNS
+    assert "icon" in CATEGORY_COLUMNS
+
+    parsed = parse_backup_zip(
+        _valid_zip(
+            categories=[
+                {
+                    "name": "Housing & Utilities",
+                    "kind": "spend",
+                    "color": "#6c5cd6",
+                    "nature": "fixed",
+                    "icon": "home",
+                },
+                {
+                    "name": "Redemptions & Maturities",
+                    "kind": "income",
+                    "color": "#0e9488",
+                    "nature": "excluded",
+                    "icon": "banknote",
+                },
+                {
+                    "name": "Bad Income Nature",
+                    "kind": "income",
+                    "color": "#008300",
+                    "nature": "fixed",
+                    "icon": "not-an-icon",
+                },
+            ]
+        )
+    )
+    assert parsed.warnings == []
+    by_name = {c.name: c for c in parsed.categories}
+    assert (by_name["Housing & Utilities"].nature, by_name["Housing & Utilities"].icon) == (
+        "fixed",
+        "home",
+    )
+    assert (
+        by_name["Redemptions & Maturities"].nature,
+        by_name["Redemptions & Maturities"].icon,
+    ) == ("excluded", "banknote")
+    assert (by_name["Bad Income Nature"].nature, by_name["Bad Income Nature"].icon) == (
+        None,
+        None,
+    )
+
+
 def test_bad_zip_bytes_raise() -> None:
     with pytest.raises(BackupParseError):
         parse_backup_zip(b"this is not a zip archive")
@@ -115,7 +165,8 @@ def test_duplicate_member_raises() -> None:
     [
         pytest.param('{"format_version": 1}', id="version-1"),
         pytest.param('{"format_version": 2}', id="version-2"),
-        pytest.param('{"format_version": 4}', id="version-4"),
+        pytest.param('{"format_version": 3}', id="version-3"),
+        pytest.param('{"format_version": 5}', id="version-5"),
         pytest.param('{"format_version": "2"}', id="string-version"),
         pytest.param('{"format_version": true}', id="bool-version"),
         pytest.param("{}", id="missing-key"),

@@ -570,7 +570,7 @@ def test_import_auto_tags_from_existing_map(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     user, account = seeded
-    food = Category(color="#2a78d6", user_id=user.id, name="Food")
+    food = Category(color="#2a78d6", user_id=user.id, name="Food", nature="variable")
     session.add(food)
     session.commit()
     session.add(
@@ -625,7 +625,7 @@ def test_import_prefills_via_alias(
     matches any merchant_tag_map row still prefills, because it tokenizes
     through an alias to a canonical the map WAS taught under."""
     user, account = seeded
-    food = Category(color="#2a78d6", user_id=user.id, name="Food")
+    food = Category(color="#2a78d6", user_id=user.id, name="Food", nature="variable")
     session.add(food)
     session.commit()
     session.add(MerchantAlias(user_id=user.id, pattern="swiggy", canonical="food delivery"))
@@ -805,7 +805,7 @@ def test_import_skips_auto_tag_for_income_and_transfer(
     "spending transactions" — read as spend + refund only.
     """
     user, account = seeded
-    salary_cat = Category(color="#2a78d6", user_id=user.id, name="Income")
+    salary_cat = Category(color="#2a78d6", user_id=user.id, name="Income", nature="variable")
     session.add(salary_cat)
     session.commit()
     session.add(
@@ -858,7 +858,7 @@ def test_import_auto_tags_refund_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     user, account = seeded
-    food = Category(color="#2a78d6", user_id=user.id, name="Food")
+    food = Category(color="#2a78d6", user_id=user.id, name="Food", nature="variable")
     session.add(food)
     session.commit()
     session.add(
@@ -944,8 +944,8 @@ def test_import_auto_tag_picks_highest_hit_count_per_merchant(
 ) -> None:
     """Two map rows for one merchant → prefetch reducer picks the winner."""
     user, account = seeded
-    food = Category(color="#2a78d6", user_id=user.id, name="Food")
-    subs = Category(color="#2a78d6", user_id=user.id, name="Subscriptions")
+    food = Category(color="#2a78d6", user_id=user.id, name="Food", nature="variable")
+    subs = Category(color="#2a78d6", user_id=user.id, name="Subscriptions", nature="variable")
     session.add_all([food, subs])
     session.commit()
     session.add_all(
@@ -1006,7 +1006,7 @@ def test_reimport_does_not_resurface_tag_map_on_dedup_skipped_rows(
     silently re-fire the lookup on already-imported rows.
     """
     user, account = seeded
-    food = Category(color="#2a78d6", user_id=user.id, name="Food")
+    food = Category(color="#2a78d6", user_id=user.id, name="Food", nature="variable")
     session.add(food)
     session.commit()
     session.add(

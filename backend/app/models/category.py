@@ -47,6 +47,7 @@ from sqlalchemy.sql import expression
 from app.models.base import Base, TimestampMixin
 
 CategoryKindStr = Literal["spend", "income"]
+CategoryNatureStr = Literal["fixed", "variable", "excluded"]
 
 
 class Category(Base, TimestampMixin):
@@ -72,6 +73,16 @@ class Category(Base, TimestampMixin):
         Index("ix_categories_user_parent_id", "user_id", "parent_id"),
         # ADR-0012 rule 7: a root always carries a colour; only a subcategory may inherit.
         CheckConstraint("parent_id IS NOT NULL OR color IS NOT NULL", name="root_has_color"),
+        # ADR-0012 rule 7: every spend root carries an explicit nature; subcategories may inherit.
+        CheckConstraint(
+            "(kind != 'spend') OR (parent_id IS NOT NULL) OR (nature IS NOT NULL)",
+            name="spend_root_nature",
+        ),
+        # ADR-0012 rule 7: income categories are flat and carry NULL (earned) or 'excluded'.
+        CheckConstraint(
+            "(kind != 'income') OR (nature IS NULL) OR (nature = 'excluded')",
+            name="income_nature",
+        ),
         # ADR-0003 rule 10: the (id, user_id) target every same-user composite FK into
         # categories references — the parent FK below included.
         Index("uq_categories_id_user", "id", "user_id", unique=True),
@@ -112,6 +123,20 @@ class Category(Base, TimestampMixin):
     # rule 7), and ``ck_categories_root_has_color`` enforces it. The hex shape is
     # validated at the schema boundary.
     color: Mapped[str | None] = mapped_column(String(16), default=None)
+    nature: Mapped[CategoryNatureStr | None] = mapped_column(
+        Enum(
+            "fixed",
+            "variable",
+            "excluded",
+            name="category_nature",
+            native_enum=False,
+            create_constraint=True,
+            validate_strings=True,
+        ),
+        default=None,
+        nullable=True,
+    )
+    icon: Mapped[str | None] = mapped_column(String(32), default=None)
 
     # The FK is two columns, but only ``parent_id`` is foreign here: ``user_id`` is the
     # row's own tenant and must never be written through this relationship — otherwise

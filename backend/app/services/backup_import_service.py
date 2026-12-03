@@ -59,7 +59,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.log_config import get_logger
-from app.models import Account, Category, CategoryKindStr, ImportBatch, Transaction
+from app.models import (
+    Account,
+    Category,
+    CategoryKindStr,
+    CategoryNatureStr,
+    ImportBatch,
+    Transaction,
+)
 from app.parsers.backup_csv import (
     ACCOUNTS_CSV,
     CATEGORIES_CSV,
@@ -71,6 +78,7 @@ from app.parsers.backup_csv import (
     parse_backup_zip,
 )
 from app.services.category_colors import active_root_colors, next_root_color
+from app.services.category_service import category_role
 from app.services.fingerprint import transaction_fingerprint
 from app.services.merchant import merchant_too_long, normalize_merchant
 from app.services.occurrence import OccurrenceAllocator
@@ -301,6 +309,33 @@ def _upsert_categories(
             used[row.kind].append(color)
         return color
 
+    def _resolve_nature(
+        row: ParsedBackupCategory, parent: Category | None
+    ) -> CategoryNatureStr | None:
+        if row.kind == "income":
+            if parent is not None:
+                return row.nature
+            return "excluded" if row.nature == "excluded" else None
+        nature: CategoryNatureStr | None = (
+            row.nature if parent is not None else (row.nature or "variable")
+        )
+        parent_name = parent.name if parent is not None else None
+        parent_nature = parent.nature if parent is not None else None
+        eff_nature = nature if nature is not None else parent_nature
+        if (
+            category_role(name=row.name, kind=row.kind, parent_name=parent_name) == "cashback"
+            and eff_nature == "excluded"
+        ):
+            warnings.append(
+                f"{CATEGORIES_CSV} row {row.line_no}: cashback category {row.name!r} cannot be "
+                "excluded — defaulted to 'variable'"
+            )
+            return "variable"
+        return nature
+
+    def _root_icon(row: ParsedBackupCategory) -> str:
+        return row.icon or "tag"
+
     for row in sorted(roots, key=lambda r: r.archived_at is not None):
         key = (row.name, row.kind)
         if key in resolved:
@@ -315,6 +350,8 @@ def _upsert_categories(
             name=row.name,
             kind=row.kind,
             color=_root_color(row),
+            nature=_resolve_nature(row, None),
+            icon=_root_icon(row),
             archived_at=row.archived_at,
             parent_id=None,
         )
@@ -361,6 +398,8 @@ def _upsert_categories(
             name=row.name,
             kind=row.kind,
             color=row.color if parent_id is not None else _root_color(row),
+            nature=_resolve_nature(row, parent),
+            icon=row.icon if parent_id is not None else _root_icon(row),
             archived_at=row.archived_at,
             parent_id=parent_id,
         )

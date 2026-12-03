@@ -7,6 +7,7 @@ callers pass ``today`` in.
 
 from __future__ import annotations
 
+import calendar
 import re
 from datetime import date
 
@@ -55,3 +56,15 @@ def fy_span(min_date: date | None, max_date: date | None, today: date) -> list[i
     start_fy = min(current_fy, fy_start_year(min_date)) if min_date else current_fy
     end_fy = max(current_fy, fy_start_year(max_date)) if max_date else current_fy
     return list(range(end_fy, start_fy - 1, -1))
+
+
+def trailing_month_window(today: date, months: int) -> tuple[date, date]:
+    """Whole calendar months ending in ``today``'s month, current month included.
+
+    Returns the first day of the oldest month and the last day of ``today``'s
+    month, so a future-dated row later this month still counts.
+    """
+    idx = today.year * 12 + today.month - 1 - (months - 1)
+    first = date(idx // 12, idx % 12 + 1, 1)
+    last = today.replace(day=calendar.monthrange(today.year, today.month)[1])
+    return first, last

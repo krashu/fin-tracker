@@ -24,6 +24,7 @@ import {
   type TransactionRead,
 } from "@/lib/api/client";
 import { formatDateWithYear, formatINR } from "@/lib/format";
+import { invalidateCategoryStats } from "@/lib/queries/invalidate";
 
 export function CardBillLinkField({
   txn,
@@ -46,6 +47,7 @@ export function CardBillLinkField({
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["transactions"] });
       queryClient.invalidateQueries({ queryKey: ["dashboards"] });
+      invalidateCategoryStats(queryClient);
       onLinked();
     },
   });

@@ -226,15 +226,15 @@ class _Recurring(NamedTuple):
 # wallet goes below zero, card bills included; tests/test_demo_data.py locks both.
 _RECURRING: list[_Recurring] = [
     # Bank: rent, loan, bills.
-    _Recurring("Rent - NoBroker", "Rent & Maintenance", "bank", 3, 28000),
-    _Recurring("Society Maintenance", "Rent & Maintenance", "bank", 5, 3500),
+    _Recurring("Rent - NoBroker", "Rent & Society", "bank", 3, 28000),
+    _Recurring("Society Maintenance", "Rent & Society", "bank", 5, 3500),
     _Recurring("HDFC Car Loan EMI", "Loan EMIs", "bank", 5, 14500),
     _Recurring("ACT Fibernet", "Bills & Utilities", "bank", 8, 1179),
     _Recurring("BESCOM Electricity", "Bills & Utilities", "bank", 12, 1800, 25),
     _Recurring("Indane Gas", "Bills & Utilities", "bank", 16, 1100, 5, months=(1, 3, 5, 7, 9, 11)),
-    _Recurring("LIC Premium", "Doctor & Diagnostics", "bank", 10, 24000, months=(3,)),
+    _Recurring("LIC Premium", "Health & Term Life", "bank", 10, 24000, months=(3,)),
     # Cash wallet.
-    _Recurring("Maid salary", "Rent & Maintenance", "cash", 1, 4000),
+    _Recurring("Maid salary", "Domestic Help & Services", "cash", 1, 4000),
     _Recurring("Chai stall", "Dining Out & Delivery", "cash", 6, 60, 30),
     _Recurring("Sabzi vendor", "Groceries", "cash", 9, 450, 30),
     _Recurring("Auto rickshaw", "Daily Commute", "cash", 14, 120, 30),
@@ -245,10 +245,10 @@ _RECURRING: list[_Recurring] = [
     _Recurring("Zomato", "Dining Out & Delivery", "card", 13, 750, 30, ("online",)),
     _Recurring("Swiggy Instamart", "Groceries", "card", 27, 900, 30, ("online",)),
     _Recurring("Uber", "Daily Commute", "card", 11, 380, 30),
-    _Recurring("Netflix", "Streaming & Subscriptions", "card", 20, 649),
-    _Recurring("Spotify", "Streaming & Subscriptions", "card", 21, 149),
+    _Recurring("Netflix", "Streaming & Apps", "card", 20, 649),
+    _Recurring("Spotify", "Streaming & Apps", "card", 21, 149),
     # ICICI Amazon Pay: fuel, phone, transit, pharmacy, outings, Diwali.
-    _Recurring("Indian Oil", "Vehicle Service & Fuel", "card2", 9, 2500, 15),
+    _Recurring("Indian Oil", "Fuel & Vehicle Care", "card2", 9, 2500, 15),
     _Recurring("Airtel", "Bills & Utilities", "card2", 27, 1199),
     _Recurring("Metro", "Daily Commute", "card2", 15, 500),
     _Recurring(
@@ -263,7 +263,7 @@ _RECURRING: list[_Recurring] = [
     _Recurring(
         "BookMyShow", "Events & Outings", "card2", 23, 900, 25, ("weekend",), (2, 4, 6, 8, 10, 12)
     ),
-    _Recurring("Tanishq", "Clothing & Personal", "card2", 20, 18000, 0, ("festive",), (10,)),
+    _Recurring("Tanishq", "Clothing & Accessories", "card2", 20, 18000, 0, ("festive",), (10,)),
 ]
 
 # One-off and extra card spends across the 12-slot cycle, on top of _RECURRING.
@@ -275,7 +275,7 @@ _SPEND_TEMPLATE: list[_SpendTemplate] = [
     _SpendTemplate(11, 5, "Big Basket", "Groceries", 2800),
     _SpendTemplate(11, 10, "Swiggy", "Dining Out & Delivery", 650, ("online",)),
     _SpendTemplate(11, 14, "Uber", "Daily Commute", 380),
-    _SpendTemplate(11, 24, "Amazon", "Shopping", 1500, ("online",)),
+    _SpendTemplate(11, 24, "Amazon", "Shopping & Personal Care", 1500, ("online",)),
     # slot 10
     _SpendTemplate(10, 6, "Big Basket", "Groceries", 3100),
     _SpendTemplate(10, 11, "Zomato", "Dining Out & Delivery", 720, ("online",)),
@@ -286,7 +286,7 @@ _SPEND_TEMPLATE: list[_SpendTemplate] = [
     _SpendTemplate(9, 9, "Swiggy", "Dining Out & Delivery", 980, ("online",)),
     _SpendTemplate(9, 12, "MakeMyTrip", "Flights & Trains", 32000, ("travel", "goa")),
     _SpendTemplate(9, 18, "Croma", "Electronics & Home", 18500, ("festive",)),
-    _SpendTemplate(9, 22, "Myntra", "Clothing & Personal", 6200, ("festive",)),
+    _SpendTemplate(9, 22, "Myntra", "Clothing & Accessories", 6200, ("festive",)),
     _SpendTemplate(9, 25, "Uber", "Daily Commute", 720, ("travel",)),
     # slot 8
     _SpendTemplate(8, 5, "Big Basket", "Groceries", 2900),
@@ -298,7 +298,7 @@ _SPEND_TEMPLATE: list[_SpendTemplate] = [
     _SpendTemplate(7, 6, "Big Basket", "Groceries", 3400),
     _SpendTemplate(7, 11, "Zomato", "Dining Out & Delivery", 850, ("online",)),
     _SpendTemplate(7, 15, "Uber", "Daily Commute", 560),
-    _SpendTemplate(7, 19, "Amazon", "Shopping", 3200, ("online", "gifts")),
+    _SpendTemplate(7, 19, "Amazon", "Shopping & Personal Care", 3200, ("online", "gifts")),
     # slot 6
     _SpendTemplate(6, 5, "Big Basket", "Groceries", 3000),
     _SpendTemplate(6, 10, "Swiggy", "Dining Out & Delivery", 700, ("online",)),
@@ -308,18 +308,18 @@ _SPEND_TEMPLATE: list[_SpendTemplate] = [
     _SpendTemplate(5, 6, "Big Basket", "Groceries", 3300),
     _SpendTemplate(5, 11, "Blue Tokai", "Dining Out & Delivery", 520, ("restaurant",)),
     _SpendTemplate(5, 15, "Uber", "Daily Commute", 410),
-    _SpendTemplate(5, 19, "Amazon", "Shopping", 2100, ("online",)),
+    _SpendTemplate(5, 19, "Amazon", "Shopping & Personal Care", 2100, ("online",)),
     _SpendTemplate(5, 8, "Manipal Hospitals", "Doctor & Diagnostics", 9500, (), "card2"),
     # slot 4
     _SpendTemplate(4, 5, "Big Basket", "Groceries", 3500),
     _SpendTemplate(4, 10, "Zomato", "Dining Out & Delivery", 890, ("online",)),
     _SpendTemplate(4, 14, "Metro", "Daily Commute", 320),
-    _SpendTemplate(4, 18, "Myntra", "Clothing & Personal", 4200),
+    _SpendTemplate(4, 18, "Myntra", "Clothing & Accessories", 4200),
     # slot 3
     _SpendTemplate(3, 4, "Big Basket", "Groceries", 3200),
     _SpendTemplate(3, 9, "Swiggy", "Dining Out & Delivery", 890, ("online",)),
     _SpendTemplate(3, 15, "Uber", "Daily Commute", 450),
-    _SpendTemplate(3, 22, "Amazon", "Shopping", 2400, ("online",)),
+    _SpendTemplate(3, 22, "Amazon", "Shopping & Personal Care", 2400, ("online",)),
     _SpendTemplate(3, 27, "Apollo Pharmacy", "Pharmacy & Medicines", 780),
     # slot 2
     _SpendTemplate(2, 3, "Blue Tokai", "Dining Out & Delivery", 520, ("restaurant",)),
@@ -349,7 +349,7 @@ _REFUND_TEMPLATE: list[_SpendTemplate] = [
         9,
         28,
         "Myntra refund",
-        "Clothing & Personal",
+        "Clothing & Accessories",
         2000,
         ("festive",),
         refund_of=(9, 22, "Myntra"),
@@ -358,30 +358,36 @@ _REFUND_TEMPLATE: list[_SpendTemplate] = [
     _SpendTemplate(7, 17, "Uber refund", "Daily Commute", 180, refund_of=(7, 15, "Uber")),
     _SpendTemplate(6, 30, "Card Cashback", "Cashback", 420),
     _SpendTemplate(
-        2, 18, "Amazon refund", "Shopping", 600, ("online",), refund_of=(3, 22, "Amazon")
+        2,
+        18,
+        "Amazon refund",
+        "Shopping & Personal Care",
+        600,
+        ("online",),
+        refund_of=(3, 22, "Amazon"),
     ),
     _SpendTemplate(2, 29, "Croma refund", "Electronics & Home", 1200, refund_of=(2, 25, "Croma")),
 ]
 
-# Bank income: salary every slot + a year-end and an appraisal bonus (Salary) and
+# Bank income: salary every slot + a year-end and an appraisal bonus (Salary & Bonus) and
 # two freelancing payouts, so income-vs-spend isn't a flat band.
 _INCOME_TEMPLATE: list[_IncomeTemplate] = [
-    _IncomeTemplate(11, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(10, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(10, 18, "Upwork", "Freelancing", 12000),
-    _IncomeTemplate(9, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(8, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(7, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(7, 15, "Acme Year-End Bonus", "Salary", 90000),
-    _IncomeTemplate(6, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(5, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(5, 22, "Consulting", "Freelancing", 15000),
-    _IncomeTemplate(4, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(4, 20, "Acme Appraisal Bonus", "Salary", 60000),
-    _IncomeTemplate(3, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(2, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(1, 1, "Acme Payroll", "Salary", 110000),
-    _IncomeTemplate(0, 1, "Acme Payroll", "Salary", 110000),
+    _IncomeTemplate(11, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(10, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(10, 18, "Upwork", "Freelance & Consulting", 12000),
+    _IncomeTemplate(9, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(8, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(7, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(7, 15, "Acme Year-End Bonus", "Salary & Bonus", 90000),
+    _IncomeTemplate(6, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(5, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(5, 22, "Consulting", "Freelance & Consulting", 15000),
+    _IncomeTemplate(4, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(4, 20, "Acme Appraisal Bonus", "Salary & Bonus", 60000),
+    _IncomeTemplate(3, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(2, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(1, 1, "Acme Payroll", "Salary & Bonus", 110000),
+    _IncomeTemplate(0, 1, "Acme Payroll", "Salary & Bonus", 110000),
 ]
 
 
@@ -1061,7 +1067,7 @@ def build_demo_sip_spends(anchor: date_t) -> list[SpendRow]:
     """Bank account debits on ``HDFC Savings`` for the mutual fund SIPs in
     :func:`build_demo_instruments`.
 
-    Categorised under ``system:investment_transfer`` (INVESTMENT_TRANSFER_CATEGORY_NAME)
+    Categorised under ``Investments & Savings`` (INVESTMENT_TRANSFER_CATEGORY_NAME)
     and dated to match each fund's allotment date. In :mod:`app.services.demo_seed`,
     these are linked via ``linked_spend_txn_id`` to the corresponding SIP rows,
     with the newest UTINIFTY SIP left unlinked to showcase manual linking.
@@ -1076,7 +1082,7 @@ def build_demo_sip_spends(anchor: date_t) -> list[SpendRow]:
                         SpendRow(
                             date=str(t["date"]),
                             merchant="BSE STAR MF - Parag Parikh Flexi Cap",
-                            category="system:investment_transfer",
+                            category="Investments & Savings",
                             rupees=int(t["amount"]) // 100,
                             account="bank",
                         )
@@ -1088,7 +1094,7 @@ def build_demo_sip_spends(anchor: date_t) -> list[SpendRow]:
                         SpendRow(
                             date=str(t["date"]),
                             merchant="ACH Debit - UTI Mutual Fund",
-                            category="system:investment_transfer",
+                            category="Investments & Savings",
                             rupees=int(t["amount"]) // 100,
                             account="bank",
                         )

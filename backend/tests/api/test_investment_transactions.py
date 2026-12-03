@@ -610,7 +610,7 @@ def test_create_investment_transaction_with_linked_spend(
     client: TestClient, seeded_user: User, instrument: Instrument, session: Session
 ) -> None:
     """Spend Seam: Creating an investment transaction with linked_spend_txn_id links the bank debit
-    and updates its category to system:investment_transfer."""
+    and updates its category to Investments & Savings."""
     _, spend_id = _make_bank_account_and_debit(client, amount_paise=-100_000)
 
     buy_payload = _buy(instrument.id, linked_spend_txn_id=spend_id)
@@ -619,12 +619,12 @@ def test_create_investment_transaction_with_linked_spend(
     data = res.json()
     assert data["linked_spend_txn_id"] == spend_id
 
-    # Spend transaction's category must now be system:investment_transfer
+    # Spend transaction's category must now be Investments & Savings
     spend_row = session.scalar(select(Transaction).where(Transaction.id == spend_id))
     assert spend_row is not None
     cat = session.scalar(select(Category).where(Category.id == spend_row.category_id))
     assert cat is not None
-    assert cat.name == "system:investment_transfer"
+    assert cat.name == "Investments & Savings"
 
 
 def test_link_and_unlink_endpoints(
@@ -651,7 +651,7 @@ def test_link_and_unlink_endpoints(
     assert spend_row is not None
     cat = session.scalar(select(Category).where(Category.id == spend_row.category_id))
     assert cat is not None
-    assert cat.name == "system:investment_transfer"
+    assert cat.name == "Investments & Savings"
 
     # Unlink via dedicated endpoint -> restores category to Other
     unlink_res = client.post(f"/api/v1/investment-transactions/{inv_id}/unlink")
@@ -755,7 +755,7 @@ def test_multiple_investments_can_link_to_same_spend_and_unlink_keeps_category_w
     client: TestClient, seeded_user: User, instrument: Instrument, session: Session
 ) -> None:
     """Spend Seam: N-to-1 cardinality allows multiple SIP buys to link to a shared auto-debit.
-    Unlinking one keeps the category as system:investment_transfer until the last link is
+    Unlinking one keeps the category as Investments & Savings until the last link is
     detached."""
     _, spend_id = _make_bank_account_and_debit(client, amount_paise=-200_000)
 
@@ -779,15 +779,15 @@ def test_multiple_investments_can_link_to_same_spend_and_unlink_keeps_category_w
     assert spend_row is not None
     cat = session.scalar(select(Category).where(Category.id == spend_row.category_id))
     assert cat is not None
-    assert cat.name == "system:investment_transfer"
+    assert cat.name == "Investments & Savings"
 
     # Unlink Buy 1 -> Buy 2 is still linked, so spend debit category stays
-    # system:investment_transfer
+    # Investments & Savings
     client.post(f"/api/v1/investment-transactions/{buy1['id']}/unlink")
     session.refresh(spend_row)
     cat_after_first = session.scalar(select(Category).where(Category.id == spend_row.category_id))
     assert cat_after_first is not None
-    assert cat_after_first.name == "system:investment_transfer"
+    assert cat_after_first.name == "Investments & Savings"
 
     # Unlink Buy 2 -> No links remain, so spend debit category reverts to Other
     client.post(f"/api/v1/investment-transactions/{buy2['id']}/unlink")
@@ -795,3 +795,44 @@ def test_multiple_investments_can_link_to_same_spend_and_unlink_keeps_category_w
     cat_after_second = session.scalar(select(Category).where(Category.id == spend_row.category_id))
     assert cat_after_second is not None
     assert cat_after_second.name == "Other"
+
+
+def test_unlink_does_not_recreate_archived_investment_category_and_reverts_spend(
+    client: TestClient, seeded_user: User, instrument: Instrument, session: Session
+) -> None:
+    """Spend Seam: Unlinking when Investments & Savings was archived must not insert a new
+    Investments & Savings category and still reverts the spend debit to Other."""
+    _, spend_id = _make_bank_account_and_debit(client, amount_paise=-100_000)
+    res = client.post(
+        "/api/v1/investment-transactions",
+        json=_buy(instrument.id, linked_spend_txn_id=spend_id),
+    )
+    assert res.status_code == 201
+    inv_id = res.json()["id"]
+
+    spend_row = session.scalar(select(Transaction).where(Transaction.id == spend_id))
+    assert spend_row is not None
+    assert spend_row.category_id is not None
+    archived_inv_id = spend_row.category_id
+
+    # User archives the Investments & Savings category after linking
+    assert client.delete(f"/api/v1/categories/{archived_inv_id}").status_code == 204
+
+    # Deleting/unlinking the buy must revert spend_row to Other without recreating the category
+    assert client.delete(f"/api/v1/investment-transactions/{inv_id}").status_code == 204
+    session.expire_all()
+    spend_after = session.scalar(select(Transaction).where(Transaction.id == spend_id))
+    assert spend_after is not None
+    reverted_cat = session.scalar(select(Category).where(Category.id == spend_after.category_id))
+    assert reverted_cat is not None
+    assert reverted_cat.name == "Other"
+
+    active_inv = session.scalars(
+        select(Category).where(
+            Category.user_id == seeded_user.id,
+            Category.name == "Investments & Savings",
+            Category.kind == "spend",
+            Category.archived_at.is_(None),
+        )
+    ).all()
+    assert active_inv == []

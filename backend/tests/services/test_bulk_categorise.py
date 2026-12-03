@@ -36,9 +36,11 @@ def _board_spend(
 
 
 def _fixture(session: Session, user: User) -> tuple[Category, Account]:
-    cat = Category(color="#2a78d6", user_id=user.id, name="Food")
+    cat = Category(color="#2a78d6", user_id=user.id, name="Food", nature="variable")
     acct = Account(user_id=user.id, name="Axis CC", type="credit_card", issuer="axis", last4="1234")
-    session.add_all([cat, acct, Category(color="#2a78d6", user_id=user.id, name="Other")])
+    session.add_all(
+        [cat, acct, Category(color="#2a78d6", user_id=user.id, name="Other", nature="variable")]
+    )
     session.flush()
     return cat, acct
 

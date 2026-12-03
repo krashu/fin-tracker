@@ -64,6 +64,20 @@ function parseIdParam(value: string | null): number | undefined {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
+const VALID_TYPE_PARAMS = new Set<TypeFilter>([
+  "spending",
+  "refunds",
+  "income",
+  "transfers",
+]);
+
+function parseTypeParam(value: string | null): TypeFilter | undefined {
+  if (value != null && VALID_TYPE_PARAMS.has(value as TypeFilter)) {
+    return value as TypeFilter;
+  }
+  return undefined;
+}
+
 export function ExpensesBoard() {
   const [selectedTxn, setSelectedTxn] = useState<TransactionRead | null>(null);
   // The row whose category was just corrected, for the "apply to past rows" offer.
@@ -71,10 +85,12 @@ export function ExpensesBoard() {
   const [pastRows, setPastRows] = useState<{ sourceId: number; seq: number } | null>(null);
   const correctionSeq = useRef(0);
 
-  // The ⌘K palette deep-links here via ?account=<id> / ?category=<id>.
+  // The ⌘K palette (and Settings -> Categories links) deep-links here via
+  // ?account=<id> / ?category=<id> / ?type=<kind>.
   const searchParams = useSearchParams();
   const urlAccountId = parseIdParam(searchParams.get("account"));
   const urlCategoryId = parseIdParam(searchParams.get("category"));
+  const urlType = parseTypeParam(searchParams.get("type"));
 
   // Filters (type view, account/category by id, month navigator) + bulk selection.
   // `monthAnchor` is always a real first-of-month (drives the stepper); `allDates`
@@ -84,9 +100,9 @@ export function ExpensesBoard() {
   // true; toggling it off returns to whatever `allDates`/`monthAnchor` already
   // held, so it never needs its own memory of "the year to go back to".
   // Default: the current month.
-  // account/category seed from the URL (deep-link on a fresh mount); the effects
-  // below keep them in sync when the palette re-navigates on the same route.
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>("spending");
+  // type/account/category seed from the URL (deep-link on a fresh mount); the
+  // effects below keep them in sync when links re-navigate on the same route.
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>(urlType ?? "spending");
   const [accountId, setAccountId] = useState<number | undefined>(urlAccountId);
   const [categoryId, setCategoryId] = useState<number | undefined>(
     urlCategoryId,
@@ -103,9 +119,9 @@ export function ExpensesBoard() {
   const year = monthAnchor.getFullYear();
 
   // Next.js doesn't remount /expenses on a query-string-only change, so a one-
-  // time seed isn't enough — a palette pick made while already on /expenses
-  // would update the URL but not the filter. Re-sync when the parsed param
-  // VALUE changes. Depending on the parsed value (not the searchParams object)
+  // time seed isn't enough — a palette or Settings pick made while already on
+  // /expenses would update the URL but not the filter. Re-sync when the parsed
+  // param VALUE changes. Depending on the parsed value (not searchParams)
   // means a manual filter edit — which never touches the URL — won't refire and
   // clobber the user's choice. Known minor edge: re-picking the same id from the
   // palette after manually clearing it won't refire (params unchanged); fine for v1.
@@ -117,6 +133,10 @@ export function ExpensesBoard() {
     setCategoryId(urlCategoryId);
     setSelectedIds(new Set());
   }, [urlCategoryId]);
+  useEffect(() => {
+    setTypeFilter(urlType ?? "spending");
+    setSelectedIds(new Set());
+  }, [urlType]);
 
   // Fetch available years for the year dropdown.
   const { years: availableYears } = useAvailableYears();

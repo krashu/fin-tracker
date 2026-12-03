@@ -354,7 +354,7 @@ def test_spend_by_category_rows_carry_their_parent_even_when_archived(
     parent; a root and the uncategorized bucket carry ``None``.
     """
     uid = axis_account.user_id
-    parent = Category(color="#2a78d6", user_id=uid, name="P", kind="spend")
+    parent = Category(color="#2a78d6", user_id=uid, name="P", kind="spend", nature="variable")
     session.add(parent)
     session.flush()
     active = Category(user_id=uid, name="A", kind="spend", parent_id=parent.id)
@@ -497,7 +497,7 @@ def test_investment_transfer_category_rows_excluded_from_living_expenses(
     axis_account: Account,
     session: Session,
 ) -> None:
-    """Spend Seam: system:investment_transfer category rows are excluded from living expense
+    """Spend Seam: Investments & Savings category rows are excluded from living expense
     aggregates in dashboards and overview, while bank account balance still reflects the debit."""
     inv_transfer_cat = get_or_create_investment_transfer_category(
         session, user_id=axis_account.user_id
@@ -788,6 +788,7 @@ def test_cross_user_rows_and_category_name_isolated(
         color="#2a78d6",
         user_id=other_user.id,
         name="STOLEN-PROTECTED-NAME",
+        nature="variable",
         is_seeded=False,
     )
     session.add_all([other_account, leaky_category])
@@ -1755,6 +1756,8 @@ def test_period_totals_empty_window_all_zero(
         "income_paise": 0,
         "expense_paise": 0,
         "net_paise": 0,
+        "excluded_income_paise": 0,
+        "excluded_spend_paise": 0,
     }
 
 
@@ -2260,6 +2263,7 @@ def test_tagging_stats_excludes_foreign_category_suggestion(
         color="#2a78d6",
         user_id=other_user.id,
         name="STOLEN-PROTECTED-NAME",
+        nature="variable",
         is_seeded=False,
     )
     session.add(leaky_category)
@@ -2553,6 +2557,10 @@ def test_overview_empty_no_accounts(client: TestClient, seeded_user: User) -> No
         "fronted_card_usage_paise": 0,
         "peer_receivables_paise": 0,
         "peer_payables_paise": 0,
+        "excluded_income_paise": 0,
+        "excluded_spend_paise": 0,
+        "trailing_12m_avg_paise": 0,
+        "monthly_baseline_paise": 0,
     }
 
 
@@ -5698,8 +5706,14 @@ def test_overview_cashback_ytd_is_spend_side(
     ``refund`` is every other positive spend, uncategorized included; income never counts.
     ``spend_ytd = gross + refund + cashback``."""
     uid = axis_account.user_id
-    food = Category(color="#2a78d6", user_id=uid, name="Food", kind="spend")
-    cashback = Category(color="#2a78d6", user_id=uid, name=CASHBACK_CATEGORY_NAME, kind="spend")
+    food = Category(color="#2a78d6", user_id=uid, name="Food", kind="spend", nature="variable")
+    cashback = Category(
+        color="#2a78d6",
+        user_id=uid,
+        name=CASHBACK_CATEGORY_NAME,
+        kind="spend",
+        nature="variable",
+    )
     salary = Category(color="#2a78d6", user_id=uid, name="Salary", kind="income")
     session.add_all([food, cashback, salary])
     session.flush()
@@ -5763,7 +5777,7 @@ class _TrendWorld:
 
 def _seed_trend_world(session: Session, account: Account) -> _TrendWorld:
     uid = account.user_id
-    household = Category(user_id=uid, name="Household", color="#2a78d6")
+    household = Category(user_id=uid, name="Household", color="#2a78d6", nature="variable")
     session.add(household)
     session.flush()
     supplies = Category(user_id=uid, name="Supplies", parent_id=household.id)
@@ -5773,7 +5787,7 @@ def _seed_trend_world(session: Session, account: Account) -> _TrendWorld:
         parent_id=household.id,
         archived_at=datetime(2026, 1, 1),
     )
-    trips = Category(color="#d95926", user_id=uid, name="Trips")
+    trips = Category(color="#d95926", user_id=uid, name="Trips", nature="variable")
     session.add_all([supplies, repairs, trips])
     session.flush()
 
@@ -5982,7 +5996,9 @@ def test_category_trend_excludes_other_users(
     other_account = Account(
         user_id=other.id, name="Other CC", type="credit_card", issuer="axis", last4="9999"
     )
-    other_cat = Category(color="#2a78d6", user_id=other.id, name="STOLEN-PROTECTED-NAME")
+    other_cat = Category(
+        color="#2a78d6", user_id=other.id, name="STOLEN-PROTECTED-NAME", nature="variable"
+    )
     session.add_all([other_account, other_cat])
     session.commit()
     session.add(
@@ -6187,3 +6203,229 @@ def test_fronted_card_usage_calculation(
     # net_personal_spend_paise:
     # gross_spend_paise (700,000) - fronted_peer_entries_paise (300,000) = 400,000 paise (₹4,000).
     assert data["net_personal_spend_paise"] == 400000
+
+
+def test_excluded_spend_and_income_natures_isolated_across_dashboards(
+    client: TestClient,
+    axis_account: Account,
+    session: Session,
+) -> None:
+    """Any spend category with ``effective_nature='excluded'`` (including inheriting children)
+    is omitted from living spend views; ``income`` with ``nature='excluded'`` is omitted from
+    earned income; ``Cashback`` (ADR-0013) remains included on CC YTD cashback."""
+    uid = axis_account.user_id
+    food = Category(user_id=uid, name="Food", kind="spend", color="#d95926", nature="variable")
+    tax = Category(
+        user_id=uid, name="Taxes & Prepayments", kind="spend", color="#0e9488", nature="excluded"
+    )
+    cashback = Category(
+        user_id=uid, name=CASHBACK_CATEGORY_NAME, kind="spend", color="#c98500", nature="variable"
+    )
+    sal = Category(user_id=uid, name="Salary & Bonus", kind="income", color="#008300", nature=None)
+    redemption = Category(
+        user_id=uid,
+        name="Redemptions & Maturities",
+        kind="income",
+        color="#0e9488",
+        nature="excluded",
+    )
+    session.add_all([food, tax, cashback, sal, redemption])
+    session.flush()
+    tds_child = Category(user_id=uid, name="Advance Tax", kind="spend", parent_id=tax.id)
+    session.add(tds_child)
+    session.flush()
+
+    session.add_all(
+        [
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 5, 10),
+                amount_paise=-100_000,
+                fingerprint="fp-ex-1",
+                transaction_type="spend",
+                category_id=food.id,
+                merchant_raw="BIG BASKET",
+            ),
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 5, 11),
+                amount_paise=-400_000,
+                fingerprint="fp-ex-2",
+                transaction_type="spend",
+                category_id=tds_child.id,
+                merchant_raw="NSDL TAX",
+            ),
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 5, 12),
+                amount_paise=5_000,
+                fingerprint="fp-ex-3",
+                transaction_type="spend",
+                category_id=cashback.id,
+                merchant_raw="CASHBACK",
+            ),
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 5, 1),
+                amount_paise=800_000,
+                fingerprint="fp-ex-4",
+                transaction_type="income",
+                category_id=sal.id,
+                merchant_raw="ACME",
+            ),
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 5, 15),
+                amount_paise=300_000,
+                fingerprint="fp-ex-5",
+                transaction_type="income",
+                category_id=redemption.id,
+                merchant_raw="SBI FD",
+            ),
+        ]
+    )
+    session.commit()
+
+    # 1. spend-by-category excludes TDS child & shows Food + Cashback (not NSDL TAX)
+    by_cat = client.get("/api/v1/dashboards/spend-by-category?month=2026-05").json()["rows"]
+    assert {r["category_id"] for r in by_cat} == {food.id, cashback.id}
+
+    # 2. top-merchants excludes excluded category merchant
+    top = client.get("/api/v1/dashboards/top-merchants?month=2026-05").json()["rows"]
+    assert [r["merchant_canonical"] for r in top] == ["big basket", "cashback"]
+
+    # 3. period-totals & overview separate earned/living vs excluded, while balance includes all
+    pt = client.get("/api/v1/dashboards/period-totals?start=2026-05-01&end=2026-05-31").json()
+    assert pt["income_paise"] == 800_000
+    assert pt["expense_paise"] == -95_000
+    assert pt["excluded_income_paise"] == 300_000
+    assert pt["excluded_spend_paise"] == -400_000
+
+    ov = client.get("/api/v1/dashboards/overview?month=2026-05").json()
+    assert ov["income_paise"] == 800_000
+    assert ov["expense_paise"] == -95_000
+    assert ov["excluded_income_paise"] == 300_000
+    assert ov["excluded_spend_paise"] == -400_000
+    acct_row = next(a for a in ov["accounts"] if a["account_id"] == axis_account.id)
+    assert acct_row["cashback_ytd_paise"] == 5_000
+    assert acct_row["balance_paise"] == axis_account.opening_balance_paise + 605_000
+
+    # 4. cashflow-by-period omits both excluded income & excluded spend
+    cf = client.get(
+        "/api/v1/dashboards/cashflow-by-period?bucket=month&start=2026-05-01&end=2026-05-31"
+    ).json()["buckets"][0]
+    assert cf["income_paise"] == 800_000
+    assert cf["expense_paise"] == -95_000
+
+    # 5. Peer splits ("you_gave") on an excluded spend txn must not reduce living gross spend
+    contact = PeerContact(user_id=uid, name="Tax Partner")
+    session.add(contact)
+    session.flush()
+    tds_txn = session.scalar(
+        select(Transaction).where(Transaction.user_id == uid, Transaction.fingerprint == "fp-ex-2")
+    )
+    assert tds_txn is not None
+    session.add(
+        PeerEntry(
+            user_id=uid,
+            contact_id=contact.id,
+            transaction_id=tds_txn.id,
+            date=date(2026, 5, 11),
+            amount_paise=80_000,
+            direction="you_gave",
+        )
+    )
+    session.commit()
+
+    ov_after_peer = client.get("/api/v1/dashboards/overview?month=2026-05").json()
+    assert ov_after_peer["gross_spend_paise"] == 100_000
+    assert ov_after_peer["fronted_peer_entries_paise"] == 0
+    assert ov_after_peer["net_personal_spend_paise"] == 100_000
+
+
+def test_overview_cadence_aware_baselines_smooth_annual_fixed_spend(
+    client: TestClient,
+    axis_account: Account,
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Annual fixed premiums in the trailing window amortize /12 in ``monthly_baseline_paise``
+    while trailing 3-month variable spend amortizes /3 and excluded SIPs stay completely out."""
+    monkeypatch.setattr(clock, "utcnow", lambda: datetime(2026, 5, 20, 6, 0, tzinfo=UTC))
+    uid = axis_account.user_id
+    fixed_cat = Category(
+        user_id=uid, name="EMIs & Insurance", kind="spend", color="#c23b6b", nature="fixed"
+    )
+    var_cat = Category(
+        user_id=uid, name="Food & Dining", kind="spend", color="#d95926", nature="variable"
+    )
+    excl_cat = Category(
+        user_id=uid, name="Investments & Savings", kind="spend", color="#008300", nature="excluded"
+    )
+    session.add_all([fixed_cat, var_cat, excl_cat])
+    session.flush()
+
+    session.add_all(
+        [
+            # Annual LIC premium ₹24,000 paid last month -> 24,00,000 / 12 = 2,00,000/mo
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 4, 10),
+                amount_paise=-2_400_000,
+                fingerprint="fp-bs-1",
+                transaction_type="spend",
+                category_id=fixed_cat.id,
+            ),
+            # Variable spend across March/April/May = ₹30,000 -> 30,00,000 / 3 = 10,00,000/mo
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 3, 15),
+                amount_paise=-1_000_000,
+                fingerprint="fp-bs-2",
+                transaction_type="spend",
+                category_id=var_cat.id,
+            ),
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 4, 15),
+                amount_paise=-1_000_000,
+                fingerprint="fp-bs-3",
+                transaction_type="spend",
+                category_id=var_cat.id,
+            ),
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 5, 15),
+                amount_paise=-1_000_000,
+                fingerprint="fp-bs-4",
+                transaction_type="spend",
+                category_id=var_cat.id,
+            ),
+            # Huge ₹50,000 SIP excluded from both baselines
+            _make_txn(
+                user_id=uid,
+                account_id=axis_account.id,
+                txn_date=date(2026, 5, 5),
+                amount_paise=-5_000_000,
+                fingerprint="fp-bs-5",
+                transaction_type="spend",
+                category_id=excl_cat.id,
+            ),
+        ]
+    )
+    session.commit()
+
+    ov = client.get(f"{_OVERVIEW_URL}?month=2026-05").json()
+    # trailing_12m_avg_paise = (2,400,000 + 3,000,000) / 12 = 450,000
+    assert ov["trailing_12m_avg_paise"] == 450_000
+    # monthly_baseline_paise = 2,400,000 / 12 + 3,000,000 / 3 = 1,200,000
+    assert ov["monthly_baseline_paise"] == 1_200_000

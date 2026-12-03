@@ -8,7 +8,7 @@ from app.models.allocation_target import (
 )
 from app.models.base import Base
 from app.models.benchmark import Benchmark, BenchmarkKindStr, BenchmarkNav
-from app.models.category import Category, CategoryKindStr
+from app.models.category import Category, CategoryKindStr, CategoryNatureStr
 from app.models.fx_rate_quote import FxRateQuote
 from app.models.import_batch import ImportBatch, ImportStatusStr
 from app.models.instrument import AssetClassStr, ExchangeStr, Instrument
@@ -50,6 +50,7 @@ __all__ = [
     "BenchmarkNav",
     "Category",
     "CategoryKindStr",
+    "CategoryNatureStr",
     "CurrencyStr",
     "ExchangeStr",
     "FxRateQuote",

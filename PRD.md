@@ -544,7 +544,17 @@ would produce wrong totals.
   create and immutable thereafter (there is no PATCH for `kind`). Spend categories serve
   `spend` transactions of either sign — a refund included
   ([ADR-0009](docs/adr/0009-refund-as-signed-spend.md)); income categories serve
-  `income`. Each row also carries a user-pickable `color` (`#rrggbb`). A root always has one (CHECK `ck_categories_root_has_color`): omit it on create and the server assigns the least-used palette slot of that kind. A subcategory's is nullable (see the inheritance rule below). Reads carry the server-resolved `display_color`; the frontend never derives a colour.
+  `income`. Each row also carries a user-pickable `color` (`#rrggbb`), a classification
+  `nature` (`fixed` | `variable` | `excluded` on `spend`; `null` [earned] | `excluded`
+  [capital inflow] on `income`), and a curated `icon` slug (`category_icons.py`). A spend
+  root always carries a colour (`ck_categories_root_has_color`) and a `nature`
+  (`ck_categories_spend_root_nature`, defaulting to `variable` when omitted on create;
+  explicit `null` is a 422), while income rows satisfy `ck_categories_income_nature`.
+  A subcategory's `color`, `nature`, and `icon` are nullable and inherit **one hop** from
+  its parent (see below). Promoting a subcategory (`parent_id: null`) materializes its
+  root colour, former `effective_nature` (for spend), and `display_icon`. Reads carry
+  server-resolved `display_color`, `effective_nature`, and `display_icon` (falling back
+  to `"tag"`); the frontend never derives them.
 - **Two levels, and no more** ([ADR-0012](docs/adr/0012-category-hierarchy.md)). A
   category carries a nullable self-FK `parent_id`. `parent_id IS NULL` is a *parent*; a
   row pointing at one is a *subcategory*. A subcategory can never itself be a parent —
@@ -556,27 +566,22 @@ would produce wrong totals.
   boundary: `GET /transactions?category_id=<parent>` matches the parent *and* its
   children, and the F8 by-category surface groups on the parent with a subcategory
   drilldown. There is no recursive walk anywhere.
-- Registration provisions a 2-level default taxonomy. `services/provisioning.py`
-  `_DEFAULT_SPEND_TAXONOMY` / `_DEFAULT_INCOME_TAXONOMY` are the live path **and the only
-  place the subcategory names are written down** — read them rather than copying the list
-  into prose here or into a test ([ADR-0012](docs/adr/0012-category-hierarchy.md)). Two
-  shape facts the rest of this PRD relies on: each `kind` has a root **"Other"** (the fallback
-  category, below), and **Cashback** is a *spend*-kind category, not income
-  ([ADR-0013](docs/adr/0013-cashback-is-a-rebate.md)).
-  - An existing user is brought to the same shape by migration 0034, which **reparents**
-    the old flat defaults under the new parents. It renames nothing and deletes nothing,
-    so a transaction tagged "Groceries" keeps its category and merely gains an ancestor.
-- **`color` inherits one hop.** A subcategory with `color IS NULL` renders in its parent's hue (`display_color`) wherever categories are listed or compared, so a family reads as one colour. Only the stacked category-trend drilldown separates siblings, by rotating the palette from the parent's slot (ADR-0012 rule 7). Every seeded subcategory is `NULL` — a seeded subcategory carrying its own hex is drift, and `tests/test_migration_parity.py` is what pins that.
+- Registration provisions a lean Indian taxonomy via `services/provisioning.py`
+  (`_DEFAULT_SPEND_TAXONOMY`, `_DEFAULT_INCOME_TAXONOMY`, `_SPEND_ROOT_META`,
+  `_INCOME_ROOT_META`, and `_SPEND_SUBCATEGORY_NATURE_OVERRIDES`) — **the only place
+  category names and defaults are written down** ([ADR-0012](docs/adr/0012-category-hierarchy.md)
+  rule 14): **13 spend roots + 29 subcategories** (retiring legacy `"system:investment_transfer"`
+  into user-facing `"Investments & Savings"` with `nature="excluded"`) and **8 flat income roots**
+  (removing the legacy `"Income ->"` wrapper and adding `"Redemptions & Maturities"` with
+  `nature="excluded"`). Each `kind` has a root **"Other"**, and **Cashback** is a *spend*-kind
+  category, not income ([ADR-0013](docs/adr/0013-cashback-is-a-rebate.md)). Existing users were
+  upgraded across migrations `0034`, `0049`, and `0055`.
+- **1-hop inheritance (`color`, `nature`, `icon`).** A subcategory with `color IS NULL` renders in its parent's hue (`display_color`); only the stacked category-trend drilldown separates siblings by rotating the palette (ADR-0012 rule 7). Every seeded subcategory carries `color=NULL` and `icon=NULL` (and `nature=NULL` unless explicitly overridden, e.g. `"Parents & Family"` -> `fixed`) — `tests/test_migration_parity.py` enforces provisioning parity.
 - Note "Transfer" is **not** a category name — that moved to the `transaction_type`
-  dimension. "Other" exists **twice**, once per `kind`, and each is an **unarchivable root**:
-  archiving it, renaming it or giving it a parent is a 422, so the F3/F4a Other-default always
-  has a target. `kind` participates in the active-name unique index, so a name-only lookup for
-  the Other-default is ambiguous and must also filter `kind`.
-- User can add / rename / **reparent** / soft-delete. **Archiving cascades one level** —
+  dimension. "Other" (`role="fallback"`) exists **twice**, once per `kind`, and each is an **unarchivable root** whose `nature` is locked (`variable` on `spend`, `null` on `income`): archiving, renaming, parenting, or changing its `nature` is a 422. `"Cashback"` (`role="cashback"`) remains a `spend`-kind rebate ([ADR-0013](docs/adr/0013-cashback-is-a-rebate.md)) and refuses `nature="excluded"` (422). `kind` participates in the active-name unique index, so a name-only lookup for the fallback is ambiguous and must also filter `kind`.
+- User can add / rename / **reparent** / **merge** / soft-delete. **Archiving cascades one level** —
   archiving a parent archives its active subcategories in the same request — and is
-  one-way. Archiving **offers to reassign** the category's transactions to another live
-  category of the same kind, as one bulk gesture. No user-facing path hard-deletes a
-  category; only whole-user teardown (guest expiry) does.
+  one-way. Both Archiving (via `reassign_to`) and non-destructive **`POST /api/v1/categories/{id}/merge`** reassign confirmed + pending transactions and stored `pre_link_category_id` values onto another active category of the same kind; merge also folds matching `merchant_tag_map` rules (`hit_count=sum`, `pinned=OR`, `last_used=max`) and archives the source (and optionally its children). No user-facing path hard-deletes a category; only whole-user teardown (guest expiry) does.
 
 ### F6. Accounts
 

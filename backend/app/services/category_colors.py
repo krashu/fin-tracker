@@ -24,8 +24,9 @@ See :doc:`/docs/adr/0012-category-hierarchy` rule 7.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 from uuid import UUID
 
 from sqlalchemy import select
@@ -108,6 +109,33 @@ def _required(value: str | None, category_id: int) -> str:
     return value
 
 
+class _ColorRow(Protocol):
+    id: int
+    parent_id: int | None
+    color: str | None
+
+
+def category_colors_for_rows(rows: Sequence[_ColorRow]) -> dict[int, CategoryColors]:
+    """Compute server-resolved colours from pre-loaded user category rows."""
+    ordered = sorted(rows, key=lambda r: r.id)
+    # Built before the pass: after a reparent a child can have a lower id than its parent.
+    own = {r.id: r.color for r in ordered}
+    seen: Counter[int] = Counter()
+    out: dict[int, CategoryColors] = {}
+    for r in ordered:
+        if r.parent_id is None:
+            c = _required(r.color, r.id)
+            out[r.id] = CategoryColors(c, c)
+            continue
+        if r.color is not None:
+            out[r.id] = CategoryColors(r.color, r.color)
+        else:
+            pc = _required(own[r.parent_id], r.parent_id)
+            out[r.id] = CategoryColors(pc, sibling_series_color(pc, seen[r.parent_id]))
+        seen[r.parent_id] += 1
+    return out
+
+
 def category_colors(session: Session, *, user_id: UUID) -> dict[int, CategoryColors]:
     """Every one of the user's categories (archived included) mapped to its colours.
 
@@ -122,19 +150,4 @@ def category_colors(session: Session, *, user_id: UUID) -> dict[int, CategoryCol
         .where(Category.user_id == user_id)
         .order_by(Category.id)
     ).all()
-    # Built before the pass: after a reparent a child can have a lower id than its parent.
-    own = {r.id: r.color for r in rows}
-    seen: Counter[int] = Counter()
-    out: dict[int, CategoryColors] = {}
-    for r in rows:
-        if r.parent_id is None:
-            c = _required(r.color, r.id)
-            out[r.id] = CategoryColors(c, c)
-            continue
-        if r.color is not None:
-            out[r.id] = CategoryColors(r.color, r.color)
-        else:
-            pc = _required(own[r.parent_id], r.parent_id)
-            out[r.id] = CategoryColors(pc, sibling_series_color(pc, seen[r.parent_id]))
-        seen[r.parent_id] += 1
-    return out
+    return category_colors_for_rows(rows)

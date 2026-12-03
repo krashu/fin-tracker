@@ -36,7 +36,7 @@ from tests.fk_bypass import foreign_keys_off
 
 
 def _cat(session: Session, user_id, name: str) -> Category:
-    cat = Category(color="#2a78d6", user_id=user_id, name=name, is_seeded=False)
+    cat = Category(color="#2a78d6", user_id=user_id, name=name, nature="variable", is_seeded=False)
     session.add(cat)
     session.commit()
     session.refresh(cat)

@@ -400,6 +400,8 @@ class PeriodTotalsResponse(BaseModel):
     income_paise: int
     expense_paise: int
     net_paise: int
+    excluded_income_paise: int = 0
+    excluded_spend_paise: int = 0
 
 
 class TaggingStatsResponse(BaseModel):
@@ -558,6 +560,10 @@ class OverviewResponse(BaseModel):
     fronted_card_usage_paise: int = 0
     peer_receivables_paise: int = 0
     peer_payables_paise: int = 0
+    excluded_income_paise: int = 0
+    excluded_spend_paise: int = 0
+    trailing_12m_avg_paise: int = 0
+    monthly_baseline_paise: int = 0
 
 
 class CategoryTrendSubcategory(BaseModel):

@@ -66,7 +66,10 @@ import { accountLabel } from "@/lib/accounts";
 import { categoryKindForType } from "@/lib/categories";
 import { paiseToRupees, rupeesToPaise } from "@/lib/format";
 import { sameLabelSet } from "@/lib/labels";
-import { invalidateRules } from "@/lib/queries/invalidate";
+import {
+  invalidateCategoryStats,
+  invalidateRules,
+} from "@/lib/queries/invalidate";
 import {
   ENTRY_DIRECTIONS,
   ENTRY_DIRECTION_LABELS,
@@ -151,6 +154,7 @@ export function TransactionDialog({
     mutationFn: () => unlinkTransaction(txn.id),
     onSuccess: () => {
       invalidateBoard();
+      invalidateCategoryStats(queryClient);
       onClose();
     },
   });

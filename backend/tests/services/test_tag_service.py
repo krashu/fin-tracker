@@ -37,7 +37,7 @@ from tests.fk_bypass import foreign_keys_off
 
 
 def _make_category(session: Session, user_id: uuid.UUID, name: str) -> Category:
-    c = Category(color="#2a78d6", user_id=user_id, name=name)
+    c = Category(color="#2a78d6", user_id=user_id, name=name, nature="variable")
     session.add(c)
     session.flush()
     return c
@@ -345,7 +345,7 @@ def test_record_tag_race_preserves_caller_pending_state(
     session.commit()
     _preinsert_racy(engine, user, food.id)
 
-    pending = Category(color="#2a78d6", user_id=user.id, name="PendingMutation")
+    pending = Category(color="#2a78d6", user_id=user.id, name="PendingMutation", nature="variable")
     session.add(pending)  # no flush — any rollback would discard it
 
     record_tag(

@@ -390,6 +390,7 @@ def test_cashback_offset_on_peer_entry(
         name=CASHBACK_CATEGORY_NAME,
         kind="spend",
         color="#22c55e",
+        nature="variable",
     )
     session.add(cashback_cat)
     session.flush()

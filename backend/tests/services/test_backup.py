@@ -46,6 +46,7 @@ from app.parsers.backup_csv import (
 from app.services import import_service
 from app.services.backup_import_service import persist_backup
 from app.services.category_colors import CATEGORY_PALETTE
+from app.services.category_service import category_natures, category_roles
 from app.services.export_service import build_backup_zip
 from app.services.fingerprint import transaction_fingerprint
 from tests.backup_zip import account, edit_transactions, make_backup_zip, txn
@@ -133,7 +134,7 @@ def _seed_source(session: Session, user_id: UUID) -> None:
     session.add_all([axis, hdfc])
     session.flush()
 
-    food = Category(user_id=user_id, name="Food", kind="spend", color="#4f46e5")
+    food = Category(user_id=user_id, name="Food", kind="spend", color="#4f46e5", nature="variable")
     salary = Category(color="#2a78d6", user_id=user_id, name="Salary", kind="income")
     session.add_all([food, salary])
     session.flush()
@@ -886,6 +887,7 @@ def test_backup_restore_hierarchical_categories_roundtrip(session: Session, user
         name="Food & Dining",
         kind="spend",
         color="#4f46e5",
+        nature="variable",
     )
     session.add_all([axis, parent_cat])
     session.flush()
@@ -955,7 +957,13 @@ def test_export_pulls_in_a_parent_category_with_no_direct_transactions(
     with a resolvable ``parent_name``, or the child would restore as an orphaned root.
     """
     axis = Account(user_id=user_id, name="Axis Bank", type="bank", opening_balance_paise=0)
-    parent = Category(user_id=user_id, name="Food & Dining", kind="spend", color="#4f46e5")
+    parent = Category(
+        user_id=user_id,
+        name="Food & Dining",
+        kind="spend",
+        color="#4f46e5",
+        nature="variable",
+    )
     session.add_all([axis, parent])
     session.flush()
     child = Category(user_id=user_id, name="Groceries", kind="spend", parent_id=parent.id)
@@ -1761,6 +1769,255 @@ def test_restored_edited_row_does_not_restage_on_statement_reimport(
 
         assert result.imported == 0
         assert result.skipped == 1
+
+
+def test_backup_v4_roundtrip_preserves_nature_and_icon(session: Session, user_id: UUID) -> None:
+    """BACKUP_FORMAT_VERSION == 4 exports and restores ``nature`` and ``icon`` cleanly,
+    preserving 1-hop NULL inheritance on subcategories and applying safe defaults on roots."""
+    from app.parsers.backup_csv import BACKUP_FORMAT_VERSION
+
+    assert BACKUP_FORMAT_VERSION == 4
+
+    acct = Account(user_id=user_id, name="HDFC", type="bank", opening_balance_paise=0)
+    housing = Category(
+        user_id=user_id,
+        name="Housing & Utilities",
+        kind="spend",
+        color="#6c5cd6",
+        nature="fixed",
+        icon="home",
+    )
+    family = Category(
+        user_id=user_id,
+        name="Family & Education",
+        kind="spend",
+        color="#a9682f",
+        nature="variable",
+        icon="gift",
+    )
+    redemptions = Category(
+        user_id=user_id,
+        name="Redemptions & Maturities",
+        kind="income",
+        color="#0e9488",
+        nature="excluded",
+        icon="banknote",
+    )
+    session.add_all([acct, housing, family, redemptions])
+    session.flush()
+
+    rent = Category(
+        user_id=user_id,
+        name="Rent & Society",
+        kind="spend",
+        parent_id=housing.id,
+        nature=None,
+        icon=None,
+    )
+    parents_sub = Category(
+        user_id=user_id,
+        name="Parents & Family",
+        kind="spend",
+        parent_id=family.id,
+        nature="fixed",
+        icon=None,
+    )
+    session.add_all([rent, parents_sub])
+    session.flush()
+
+    _add_txn(
+        session,
+        user_id=user_id,
+        account_id=acct.id,
+        day=10,
+        amount=-2800000,
+        txn_type="spend",
+        merchant_norm="nobroker",
+        category_id=rent.id,
+    )
+    _add_txn(
+        session,
+        user_id=user_id,
+        account_id=acct.id,
+        day=11,
+        amount=-1000000,
+        txn_type="spend",
+        merchant_norm="family transfer",
+        category_id=parents_sub.id,
+    )
+    _add_txn(
+        session,
+        user_id=user_id,
+        account_id=acct.id,
+        day=12,
+        amount=5000000,
+        txn_type="income",
+        merchant_norm="sbi fd maturity",
+        category_id=redemptions.id,
+    )
+    session.commit()
+
+    zip_bytes = build_backup_zip(session, user_id=user_id)
+    parsed = parse_backup_zip(zip_bytes)
+    assert parsed.warnings == []
+
+    with fresh_db() as (target_session, target_uid):
+        result = persist_backup(
+            target_session,
+            user_id=target_uid,
+            parsed=parsed,
+            source_file_hash="v4-hash",
+        )
+        target_session.commit()
+        assert result.categories_new == 5
+
+        restored = {
+            (c.name, c.kind): c
+            for c in target_session.scalars(select(Category).where(Category.user_id == target_uid))
+        }
+        assert restored[("Housing & Utilities", "spend")].nature == "fixed"
+        assert restored[("Housing & Utilities", "spend")].icon == "home"
+        assert restored[("Rent & Society", "spend")].nature is None
+        assert restored[("Rent & Society", "spend")].icon is None
+        assert restored[("Parents & Family", "spend")].nature == "fixed"
+        assert restored[("Redemptions & Maturities", "income")].nature == "excluded"
+        assert restored[("Redemptions & Maturities", "income")].icon == "banknote"
+
+
+def test_backup_v4_restore_without_nature_or_icon_applies_safe_root_defaults(
+    session: Session, user_id: UUID
+) -> None:
+    parsed = ParsedBackup(
+        accounts=[],
+        categories=[
+            ParsedBackupCategory(
+                line_no=2,
+                name="Uncoded Spend",
+                kind="spend",
+                color=None,
+                archived_at=None,
+                nature=None,
+                icon=None,
+            ),
+            ParsedBackupCategory(
+                line_no=3,
+                name="Uncoded Income",
+                kind="income",
+                color=None,
+                archived_at=None,
+                nature=None,
+                icon=None,
+            ),
+            ParsedBackupCategory(
+                line_no=4,
+                name="Orphan Sub",
+                kind="spend",
+                color=None,
+                archived_at=None,
+                parent_name="Missing Parent",
+                nature=None,
+                icon=None,
+            ),
+        ],
+        transactions=[],
+        warnings=[],
+    )
+
+    result = persist_backup(session, user_id=user_id, parsed=parsed, source_file_hash="v4-defaults")
+    session.commit()
+    assert len(result.warnings) == 1
+
+    by_name = {
+        c.name: c for c in session.scalars(select(Category).where(Category.user_id == user_id))
+    }
+    assert (by_name["Uncoded Spend"].nature, by_name["Uncoded Spend"].icon) == ("variable", "tag")
+    assert (by_name["Uncoded Income"].nature, by_name["Uncoded Income"].icon) == (None, "tag")
+    assert (by_name["Orphan Sub"].nature, by_name["Orphan Sub"].icon) == ("variable", "tag")
+
+
+def test_restore_cashback_excluded_coerces_to_variable_with_warning(
+    session: Session, user_id: UUID
+) -> None:
+    """ADR-0013: restored cashback categories (root, explicit child, or inheriting child under an
+    excluded parent) must never remain excluded."""
+    parsed = ParsedBackup(
+        accounts=[],
+        categories=[
+            ParsedBackupCategory(
+                line_no=2,
+                name="Cashback",
+                kind="spend",
+                color=None,
+                archived_at=None,
+                nature="excluded",
+                icon=None,
+            ),
+            ParsedBackupCategory(
+                line_no=3,
+                name="Card Rewards",
+                kind="spend",
+                color=None,
+                archived_at=None,
+                parent_name="Cashback",
+                nature="excluded",
+                icon=None,
+            ),
+        ],
+        transactions=[],
+        warnings=[],
+    )
+
+    result = persist_backup(session, user_id=user_id, parsed=parsed, source_file_hash="cb-excl-1")
+    session.commit()
+
+    cats = list(session.scalars(select(Category).where(Category.user_id == user_id)))
+    by_name = {c.name: c for c in cats}
+    roles = category_roles(session, categories=cats, user_id=user_id, rows=cats)
+    natures = category_natures(session, user_id=user_id, rows=cats)
+
+    assert by_name["Cashback"].nature == "variable"
+    assert by_name["Card Rewards"].nature != "excluded"
+    for c in cats:
+        if roles[c.id] == "cashback":
+            assert natures[c.id] != "excluded"
+    assert len(result.warnings) == 2
+
+    # Separate fresh DB: an inheriting "Cashback" subcategory under an excluded root
+    with fresh_db() as (s2, uid2):
+        parsed2 = ParsedBackup(
+            accounts=[],
+            categories=[
+                ParsedBackupCategory(
+                    line_no=2,
+                    name="Excluded Perks",
+                    kind="spend",
+                    color=None,
+                    archived_at=None,
+                    nature="excluded",
+                    icon=None,
+                ),
+                ParsedBackupCategory(
+                    line_no=3,
+                    name="Cashback",
+                    kind="spend",
+                    color=None,
+                    archived_at=None,
+                    parent_name="Excluded Perks",
+                    nature=None,
+                    icon=None,
+                ),
+            ],
+            transactions=[],
+            warnings=[],
+        )
+        res2 = persist_backup(s2, user_id=uid2, parsed=parsed2, source_file_hash="cb-excl-2")
+        s2.commit()
+        cats2 = list(s2.scalars(select(Category).where(Category.user_id == uid2)))
+        natures2 = category_natures(s2, user_id=uid2, rows=cats2)
+        cb2 = next(c for c in cats2 if c.name == "Cashback")
+        assert cb2.nature == "variable"
+        assert natures2[cb2.id] == "variable"
+        assert len(res2.warnings) == 1
 
 
 def test_restore_rejects_a_row_whose_origin_account_is_missing(

@@ -104,7 +104,13 @@ def test_cashflow_waterfall_endpoint(
     """GET /api/v1/dashboards/cashflow-waterfall returns annual inflow-to-wealth data."""
     bank = _make_bank(session, seeded_user, opening_balance_paise=0)
     cat_inc = Category(user_id=seeded_user.id, name="Salary", kind="income", color="#10b981")
-    cat_exp = Category(user_id=seeded_user.id, name="Groceries", kind="spend", color="#f43f5e")
+    cat_exp = Category(
+        user_id=seeded_user.id,
+        name="Groceries",
+        kind="spend",
+        color="#f43f5e",
+        nature="variable",
+    )
     session.add_all([cat_inc, cat_exp])
     session.flush()
 
@@ -136,6 +142,110 @@ def test_cashflow_waterfall_endpoint(
     assert data["total_living_expenses_paise"] == -500_000
     assert data["net_liquid_surplus_paise"] == 1_500_000
     assert len(data["steps"]) >= 3
+
+
+def test_cashflow_waterfall_reconciles_excluded_income_and_taxes(
+    client: TestClient, session: Session, seeded_user: User
+) -> None:
+    """Waterfall keeps earned income and living spend clean while reconciling
+    ``Redemptions & Maturities``, ``Investments & Savings``, and ``Taxes & Prepayments``
+    to the exact paisa."""
+    bank = _make_bank(session, seeded_user, opening_balance_paise=0)
+    cat_sal = Category(
+        user_id=seeded_user.id, name="Salary & Bonus", kind="income", color="#008300"
+    )
+    cat_red = Category(
+        user_id=seeded_user.id,
+        name="Redemptions & Maturities",
+        kind="income",
+        color="#0e9488",
+        nature="excluded",
+    )
+    cat_food = Category(
+        user_id=seeded_user.id,
+        name="Food & Dining",
+        kind="spend",
+        color="#d95926",
+        nature="variable",
+    )
+    cat_tax = Category(
+        user_id=seeded_user.id,
+        name="Taxes & Prepayments",
+        kind="spend",
+        color="#0e9488",
+        nature="excluded",
+    )
+    cat_inv = Category(
+        user_id=seeded_user.id,
+        name="Investments & Savings",
+        kind="spend",
+        color="#008300",
+        nature="excluded",
+    )
+    session.add_all([cat_sal, cat_red, cat_food, cat_tax, cat_inv])
+    session.flush()
+
+    _make_txn(
+        session,
+        seeded_user,
+        bank,
+        1_000_000,
+        date(2026, 4, 1),
+        txn_type="income",
+        category_id=cat_sal.id,
+    )
+    _make_txn(
+        session,
+        seeded_user,
+        bank,
+        500_000,
+        date(2026, 4, 5),
+        txn_type="income",
+        category_id=cat_red.id,
+    )
+    _make_txn(
+        session,
+        seeded_user,
+        bank,
+        -200_000,
+        date(2026, 4, 10),
+        txn_type="spend",
+        category_id=cat_food.id,
+    )
+    _make_txn(
+        session,
+        seeded_user,
+        bank,
+        -150_000,
+        date(2026, 4, 12),
+        txn_type="spend",
+        category_id=cat_tax.id,
+    )
+    _make_txn(
+        session,
+        seeded_user,
+        bank,
+        -300_000,
+        date(2026, 4, 15),
+        txn_type="spend",
+        category_id=cat_inv.id,
+    )
+
+    resp = client.get("/api/v1/dashboards/cashflow-waterfall?year=2026")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["gross_income_paise"] == 1_000_000
+    assert data["excluded_income_paise"] == 500_000
+    assert data["total_living_expenses_paise"] == -200_000
+    assert data["excluded_spend_paise"] == -150_000
+    assert data["investment_transfers_paise"] == -300_000
+    assert data["net_liquid_surplus_paise"] == 850_000
+    assert data["steps"][-1]["cumulative_paise"] == data["net_liquid_surplus_paise"]
+    step_kinds = {s["label"]: s["kind"] for s in data["steps"]}
+    assert step_kinds["Gross Income"] == "income"
+    assert step_kinds["Capital Inflows & Redemptions"] == "excluded_income"
+    assert step_kinds["Taxes & Excluded Outflows"] == "excluded_spend"
+    assert step_kinds["Food & Dining"] == "expense"
 
 
 def test_net_worth_tenant_isolation(

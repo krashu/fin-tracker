@@ -76,8 +76,14 @@ export function DailyPulseRibbon({ overview, isLoading }: DailyPulseRibbonProps)
   );
   const liquidPaise = liquidAccounts.reduce((sum, a) => sum + a.balance_paise, 0);
 
-  // Runway buffer in months based on current month spend rate (floor at 1000 INR to avoid /0)
-  const monthlyBurn = Math.max(monthSpendPaise, 100000);
+  // Runway buffer in months based on cadence-aware monthly baseline when available,
+  // falling back to current month spend rate (floor at 1000 INR to avoid /0)
+  const monthlyBurn = Math.max(
+    overview?.monthly_baseline_paise && overview.monthly_baseline_paise > 0
+      ? overview.monthly_baseline_paise
+      : monthSpendPaise,
+    100000,
+  );
   const runwayMonths = (liquidPaise / monthlyBurn).toFixed(1);
 
   // Liquid accounts snippet (e.g. "HDFC ₹3.85L · Cash ₹11.6K")

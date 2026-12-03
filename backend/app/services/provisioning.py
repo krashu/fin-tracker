@@ -36,9 +36,10 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Category, MerchantAlias, MerchantTagMap
+from app.models import Category, CategoryNatureStr, MerchantAlias, MerchantTagMap
+from app.services.category_icons import DEFAULT_CATEGORY_ICON
 
-# (parent_name, color, subcategories) — 2-level streamlined English taxonomy.
+# (parent_name, color, subcategories) — 2-level lean Indian taxonomy (PRD §F5).
 _DEFAULT_SPEND_TAXONOMY: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "Food & Dining",
@@ -52,40 +53,70 @@ _DEFAULT_SPEND_TAXONOMY: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "Housing & Utilities",
         "#6c5cd6",
         (
-            "Rent & Maintenance",
+            "Rent & Society",
             "Bills & Utilities",
+            "Domestic Help & Services",
         ),
     ),
     (
-        "Transport & Commute",
+        "Transport & Vehicle",
         "#2a78d6",
         (
             "Daily Commute",
-            "Vehicle Service & Fuel",
+            "Fuel & Vehicle Care",
         ),
     ),
     (
-        "Shopping",
+        "Shopping & Personal Care",
         "#d55181",
         (
-            "Clothing & Personal",
+            "Clothing & Accessories",
             "Electronics & Home",
+            "Salon & Grooming",
         ),
     ),
     (
-        "Healthcare",
+        "Health & Wellness",
         "#e34948",
         (
             "Pharmacy & Medicines",
             "Doctor & Diagnostics",
+            "Gym & Fitness",
         ),
     ),
     (
         "Entertainment & Subscriptions",
         "#b246c0",
         (
-            "Streaming & Subscriptions",
+            "Streaming & Apps",
             "Events & Outings",
+        ),
+    ),
+    (
+        "Travel",
+        "#0e97c4",
+        (
+            "Flights & Trains",
+            "Hotels & Stays",
+        ),
+    ),
+    (
+        "Family & Education",
+        "#a9682f",
+        (
+            "Parents & Family",
+            "Education & Courses",
+            "Gifts & Festivals",
+        ),
+    ),
+    (
+        "EMIs, Insurance & Fees",
+        "#c23b6b",
+        (
+            "Loan EMIs",
+            "Health & Term Life",
+            "Motor & Asset Insurance",
+            "Bank & Card Fees",
         ),
     ),
     (
@@ -93,20 +124,16 @@ _DEFAULT_SPEND_TAXONOMY: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         "#008300",
         (
             "Mutual Funds & SIPs",
-            "Stocks & Securities",
+            "Stocks & ETFs",
+            "FD, PPF & Debt",
         ),
     ),
     (
-        "Loans & EMIs",
-        "#c23b6b",
-        ("Loan EMIs",),
-    ),
-    (
-        "Travel & Vacations",
-        "#0e97c4",
+        "Taxes & Prepayments",
+        "#0e9488",
         (
-            "Flights & Trains",
-            "Hotels & Stays",
+            "Income & Advance Tax",
+            "Loan Prepayments",
         ),
     ),
     # Purchase cashback is a rebate on spending, so it is spend-kind (ADR-0013).
@@ -122,23 +149,47 @@ _DEFAULT_SPEND_TAXONOMY: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ),
 )
 
+_SPEND_ROOT_META: dict[str, tuple[CategoryNatureStr, str]] = {
+    "Food & Dining": ("variable", "utensils"),
+    "Housing & Utilities": ("fixed", "home"),
+    "Transport & Vehicle": ("variable", "car"),
+    "Shopping & Personal Care": ("variable", "shopping-bag"),
+    "Health & Wellness": ("variable", "heart-pulse"),
+    "Entertainment & Subscriptions": ("variable", "play"),
+    "Travel": ("variable", "plane"),
+    "Family & Education": ("variable", "gift"),
+    "EMIs, Insurance & Fees": ("fixed", "shield"),
+    "Investments & Savings": ("excluded", "trending-up"),
+    "Taxes & Prepayments": ("excluded", "landmark"),
+    "Cashback": ("variable", "percent"),
+    "Other": ("variable", DEFAULT_CATEGORY_ICON),
+}
+
+_SPEND_SUBCATEGORY_NATURE_OVERRIDES: dict[str, CategoryNatureStr] = {
+    "Parents & Family": "fixed",
+}
+
 _DEFAULT_INCOME_TAXONOMY: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    (
-        "Income",
-        "#008300",
-        (
-            "Salary",
-            "Freelancing",
-            "Investment Returns",
-            "Rental Income",
-        ),
-    ),
-    (
-        "Other",
-        "#94a3b8",
-        (),
-    ),
+    ("Salary & Bonus", "#008300", ()),
+    ("Freelance & Consulting", "#2a78d6", ()),
+    ("Dividends & Interest", "#1baf7a", ()),
+    ("Rental Income", "#6c5cd6", ()),
+    ("Tax Refunds", "#0e97c4", ()),
+    ("Gifts & Windfalls", "#c98500", ()),
+    ("Redemptions & Maturities", "#0e9488", ()),
+    ("Other", "#94a3b8", ()),
 )
+
+_INCOME_ROOT_META: dict[str, tuple[CategoryNatureStr | None, str]] = {
+    "Salary & Bonus": (None, "briefcase"),
+    "Freelance & Consulting": (None, "laptop"),
+    "Dividends & Interest": (None, "trending-up"),
+    "Rental Income": (None, "home"),
+    "Tax Refunds": (None, "receipt"),
+    "Gifts & Windfalls": (None, "gift"),
+    "Redemptions & Maturities": ("excluded", "banknote"),
+    "Other": (None, DEFAULT_CATEGORY_ICON),
+}
 
 # (pattern, canonical, category_name) — the seed merchant dictionary (research §13.6).
 # Every string is written ALREADY in normalize_merchant()-normalized form (lowercase,
@@ -173,6 +224,8 @@ _MERCHANT_DICTIONARY: tuple[tuple[str, str, str], ...] = (
     ("bigbasket", "big basket", "Groceries"),
     ("big basket", "big basket", "Groceries"),
     ("swiggy instamart", "swiggy instamart", "Groceries"),
+    ("blinkit", "blinkit", "Groceries"),
+    ("zepto", "zepto", "Groceries"),
     ("dmart", "dmart", "Groceries"),
     ("jiomart", "jiomart", "Groceries"),
     ("natures basket", "natures basket", "Groceries"),
@@ -180,7 +233,7 @@ _MERCHANT_DICTIONARY: tuple[tuple[str, str, str], ...] = (
     ("milkbasket", "milkbasket", "Groceries"),
     ("licious", "licious", "Groceries"),
     ("country delight", "country delight", "Groceries"),
-    # Transport & Commute
+    # Transport & Vehicle
     ("uber", "uber", "Daily Commute"),
     # Narrower than "uber" and therefore matched first (decision 2's longest-first sort), so
     # Uber Eats gets its OWN canonical instead of folding onto Uber rides. Without it a single
@@ -196,25 +249,28 @@ _MERCHANT_DICTIONARY: tuple[tuple[str, str, str], ...] = (
     ("rapido", "rapido", "Daily Commute"),
     ("namma yatri", "namma yatri", "Daily Commute"),
     ("yulu", "yulu", "Daily Commute"),
-    # Streaming & Subscriptions
-    ("netflix", "netflix", "Streaming & Subscriptions"),
-    ("spotify", "spotify", "Streaming & Subscriptions"),
-    ("hotstar", "hotstar", "Streaming & Subscriptions"),
-    ("disney hotstar", "hotstar", "Streaming & Subscriptions"),
-    ("sonyliv", "sonyliv", "Streaming & Subscriptions"),
-    ("zee5", "zee5", "Streaming & Subscriptions"),
-    ("jiocinema", "jiocinema", "Streaming & Subscriptions"),
-    ("youtube premium", "youtube premium", "Streaming & Subscriptions"),
-    ("amazon prime", "amazon prime", "Streaming & Subscriptions"),
-    ("amazon prime video", "amazon prime video", "Streaming & Subscriptions"),
-    ("wynk music", "wynk music", "Streaming & Subscriptions"),
-    ("audible", "audible", "Streaming & Subscriptions"),
-    ("kindle unlimited", "kindle unlimited", "Streaming & Subscriptions"),
-    ("icloud", "icloud", "Streaming & Subscriptions"),
-    ("office 365", "office 365", "Streaming & Subscriptions"),
-    ("google one", "google one", "Streaming & Subscriptions"),
-    ("linkedin premium", "linkedin premium", "Streaming & Subscriptions"),
-    # Travel & Vacations
+    ("hpcl", "hpcl", "Fuel & Vehicle Care"),
+    ("iocl", "iocl", "Fuel & Vehicle Care"),
+    ("bpcl", "bpcl", "Fuel & Vehicle Care"),
+    # Streaming & Apps
+    ("netflix", "netflix", "Streaming & Apps"),
+    ("spotify", "spotify", "Streaming & Apps"),
+    ("hotstar", "hotstar", "Streaming & Apps"),
+    ("disney hotstar", "hotstar", "Streaming & Apps"),
+    ("sonyliv", "sonyliv", "Streaming & Apps"),
+    ("zee5", "zee5", "Streaming & Apps"),
+    ("jiocinema", "jiocinema", "Streaming & Apps"),
+    ("youtube premium", "youtube premium", "Streaming & Apps"),
+    ("amazon prime", "amazon prime", "Streaming & Apps"),
+    ("amazon prime video", "amazon prime video", "Streaming & Apps"),
+    ("wynk music", "wynk music", "Streaming & Apps"),
+    ("audible", "audible", "Streaming & Apps"),
+    ("kindle unlimited", "kindle unlimited", "Streaming & Apps"),
+    ("icloud", "icloud", "Streaming & Apps"),
+    ("office 365", "office 365", "Streaming & Apps"),
+    ("google one", "google one", "Streaming & Apps"),
+    ("linkedin premium", "linkedin premium", "Streaming & Apps"),
+    # Travel
     ("makemytrip", "makemytrip", "Flights & Trains"),
     ("irctc", "irctc", "Flights & Trains"),
     ("goibibo", "goibibo", "Flights & Trains"),
@@ -228,13 +284,13 @@ _MERCHANT_DICTIONARY: tuple[tuple[str, str, str], ...] = (
     ("agoda", "agoda", "Hotels & Stays"),
     ("ixigo", "ixigo", "Flights & Trains"),
     ("abhibus", "abhibus", "Flights & Trains"),
-    # Healthcare
+    # Health & Wellness
     ("apollo pharmacy", "apollo pharmacy", "Pharmacy & Medicines"),
     ("pharmeasy", "pharmeasy", "Pharmacy & Medicines"),
     ("1mg", "1mg", "Pharmacy & Medicines"),
     ("netmeds", "netmeds", "Pharmacy & Medicines"),
     ("practo", "practo", "Doctor & Diagnostics"),
-    ("cult fit", "cult fit", "Doctor & Diagnostics"),
+    ("cult fit", "cult fit", "Gym & Fitness"),
     ("healthkart", "healthkart", "Pharmacy & Medicines"),
     ("lal pathlabs", "lal pathlabs", "Doctor & Diagnostics"),
     ("metropolis healthcare", "metropolis healthcare", "Doctor & Diagnostics"),
@@ -244,19 +300,19 @@ _MERCHANT_DICTIONARY: tuple[tuple[str, str, str], ...] = (
     ("manipal hospitals", "manipal hospitals", "Doctor & Diagnostics"),
     ("apollo hospitals", "apollo hospitals", "Doctor & Diagnostics"),
     ("medlife", "medlife", "Pharmacy & Medicines"),
-    # Shopping
-    ("flipkart", "flipkart", "Shopping"),
-    ("myntra", "myntra", "Clothing & Personal"),
-    ("ajio", "ajio", "Clothing & Personal"),
-    ("nykaa", "nykaa", "Clothing & Personal"),
+    # Shopping & Personal Care
+    ("flipkart", "flipkart", "Shopping & Personal Care"),
+    ("myntra", "myntra", "Clothing & Accessories"),
+    ("ajio", "ajio", "Clothing & Accessories"),
+    ("nykaa", "nykaa", "Salon & Grooming"),
     ("croma", "croma", "Electronics & Home"),
-    ("tata cliq", "tata cliq", "Shopping"),
-    ("meesho", "meesho", "Shopping"),
-    ("lenskart", "lenskart", "Clothing & Personal"),
-    ("decathlon", "decathlon", "Clothing & Personal"),
+    ("tata cliq", "tata cliq", "Shopping & Personal Care"),
+    ("meesho", "meesho", "Shopping & Personal Care"),
+    ("lenskart", "lenskart", "Clothing & Accessories"),
+    ("decathlon", "decathlon", "Gym & Fitness"),
     ("ikea", "ikea", "Electronics & Home"),
     ("pepperfry", "pepperfry", "Electronics & Home"),
-    ("urban company", "urban company", "Rent & Maintenance"),
+    ("urban company", "urban company", "Domestic Help & Services"),
     # Bills & Utilities
     ("airtel", "airtel", "Bills & Utilities"),
     ("bsnl", "bsnl", "Bills & Utilities"),
@@ -264,6 +320,14 @@ _MERCHANT_DICTIONARY: tuple[tuple[str, str, str], ...] = (
     ("act fibernet", "act fibernet", "Bills & Utilities"),
     ("jiofiber", "jiofiber", "Bills & Utilities"),
     ("vodafone idea", "vodafone idea", "Bills & Utilities"),
+    ("bescom", "bescom", "Bills & Utilities"),
+    # Investments & Savings + Insurance
+    ("zerodha", "zerodha", "Stocks & ETFs"),
+    ("groww", "groww", "Mutual Funds & SIPs"),
+    ("kuvera", "kuvera", "Mutual Funds & SIPs"),
+    ("hdfc ergo", "hdfc ergo", "Health & Term Life"),
+    ("lic", "lic", "Health & Term Life"),
+    ("acko", "acko", "Motor & Asset Insurance"),
     # Entertainment & Events
     ("bookmyshow", "bookmyshow", "Events & Outings"),
     ("inox", "inox", "Events & Outings"),
@@ -314,6 +378,7 @@ def provision_default_categories(session: Session, user_id: UUID) -> None:
     # 1. Insert spend and income parent categories first
     parent_rows: list[Category] = []
     for parent_name, color, _ in _DEFAULT_SPEND_TAXONOMY:
+        nature, icon = _SPEND_ROOT_META[parent_name]
         parent_rows.append(
             Category(
                 user_id=user_id,
@@ -321,10 +386,13 @@ def provision_default_categories(session: Session, user_id: UUID) -> None:
                 kind="spend",
                 is_seeded=True,
                 color=color,
+                nature=nature,
+                icon=icon,
                 parent_id=None,
             )
         )
     for parent_name, color, _ in _DEFAULT_INCOME_TAXONOMY:
+        inc_nature, icon = _INCOME_ROOT_META[parent_name]
         parent_rows.append(
             Category(
                 user_id=user_id,
@@ -332,20 +400,11 @@ def provision_default_categories(session: Session, user_id: UUID) -> None:
                 kind="income",
                 is_seeded=True,
                 color=color,
+                nature=inc_nature,
+                icon=icon,
                 parent_id=None,
             )
         )
-    # Spend Seam (Milestone 1 Step 3): system:investment_transfer category
-    parent_rows.append(
-        Category(
-            user_id=user_id,
-            name="system:investment_transfer",
-            kind="spend",
-            is_seeded=True,
-            color="#64748b",
-            parent_id=None,
-        )
-    )
     session.add_all(parent_rows)
     session.flush()
 
@@ -364,6 +423,8 @@ def provision_default_categories(session: Session, user_id: UUID) -> None:
                     kind="spend",
                     is_seeded=True,
                     color=None,
+                    nature=_SPEND_SUBCATEGORY_NATURE_OVERRIDES.get(sub_name),
+                    icon=None,
                     parent_id=pid,
                 )
             )
@@ -377,6 +438,8 @@ def provision_default_categories(session: Session, user_id: UUID) -> None:
                     kind="income",
                     is_seeded=True,
                     color=None,
+                    nature=None,
+                    icon=None,
                     parent_id=pid,
                 )
             )

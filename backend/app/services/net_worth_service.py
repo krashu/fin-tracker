@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.core import clock
@@ -52,7 +52,12 @@ from app.schemas.net_worth import (
     WaterfallStep,
     YearTypeStr,
 )
-from app.services.category_service import INVESTMENT_TRANSFER_CATEGORY_NAME
+from app.services.category_service import (
+    excluded_income_category_ids,
+    excluded_spend_category_ids,
+    investment_transfer_category_ids,
+    load_user_categories,
+)
 from app.services.market_pricing import filled_series, get_instrument
 from app.services.portfolio_analytics_service import (
     instrument_to_price_key,
@@ -620,30 +625,99 @@ def compute_cashflow_waterfall(
     else:  # fiscal
         start_date, end_date = fy_bounds(year)
 
-    # 1. Gross Income (signed sum of income transactions, reversals net down)
-    income_stmt = select(Transaction.amount_paise).where(
-        Transaction.user_id == user_id,
-        Transaction.transaction_type == "income",
-        Transaction.confirmed_at.is_not(None),
-        Transaction.date.between(start_date, end_date),
-    )
-    gross_income_paise = sum(session.scalars(income_stmt).all() or [0])
+    # 1. Category classification sets (1-hop nature inheritance from single categories scan)
+    user_cats = load_user_categories(session, user_id=user_id)
+    excluded_income_ids = excluded_income_category_ids(session, user_id=user_id, rows=user_cats)
+    excluded_spend_ids = excluded_spend_category_ids(session, user_id=user_id, rows=user_cats)
+    inv_transfer_ids = investment_transfer_category_ids(session, user_id=user_id, rows=user_cats)
+    other_excluded_spend_ids = excluded_spend_ids - inv_transfer_ids
 
-    # 2. Investment transfer category identification
-    inv_transfer_cat_id = session.scalar(
-        select(Category.id).where(
-            Category.user_id == user_id,
-            Category.name == INVESTMENT_TRANSFER_CATEGORY_NAME,
+    # 2. Earned income, excluded inflows, investment transfers, and excluded outflows (1 SQL pass)
+    earned_income_cond = (
+        and_(
+            Transaction.transaction_type == "income",
+            or_(
+                Transaction.category_id.is_(None),
+                ~Transaction.category_id.in_(excluded_income_ids),
+            ),
         )
+        if excluded_income_ids
+        else (Transaction.transaction_type == "income")
     )
+    earned_income_expr = func.sum(case((earned_income_cond, Transaction.amount_paise), else_=0))
+    excluded_income_expr = (
+        func.sum(
+            case(
+                (
+                    and_(
+                        Transaction.transaction_type == "income",
+                        Transaction.category_id.in_(excluded_income_ids),
+                    ),
+                    Transaction.amount_paise,
+                ),
+                else_=0,
+            )
+        )
+        if excluded_income_ids
+        else literal(0)
+    )
+    inv_transfer_expr = (
+        func.sum(
+            case(
+                (
+                    and_(
+                        Transaction.transaction_type == "spend",
+                        Transaction.category_id.in_(inv_transfer_ids),
+                    ),
+                    Transaction.amount_paise,
+                ),
+                else_=0,
+            )
+        )
+        if inv_transfer_ids
+        else literal(0)
+    )
+    other_excluded_expr = (
+        func.sum(
+            case(
+                (
+                    and_(
+                        Transaction.transaction_type == "spend",
+                        Transaction.category_id.in_(other_excluded_spend_ids),
+                    ),
+                    Transaction.amount_paise,
+                ),
+                else_=0,
+            )
+        )
+        if other_excluded_spend_ids
+        else literal(0)
+    )
+    gross_inc_raw, excl_inc_raw, inv_spend_raw, other_excl_raw = session.execute(
+        select(
+            earned_income_expr,
+            excluded_income_expr,
+            inv_transfer_expr,
+            other_excluded_expr,
+        ).where(
+            Transaction.user_id == user_id,
+            Transaction.transaction_type.in_(("income", "spend")),
+            Transaction.confirmed_at.is_not(None),
+            Transaction.date.between(start_date, end_date),
+        )
+    ).one()
+    gross_income_paise = int(gross_inc_raw or 0)
+    excluded_income_paise = int(excl_inc_raw or 0)
+    inv_transfer_spend = int(inv_spend_raw or 0)
+    excluded_spend_paise = int(other_excl_raw or 0)
 
-    # 3. Living Expenses (signed sum of spend transactions, excluding investment transfers)
+    # 3. Living Expenses (signed SQL GROUP BY per category excluding all nature='excluded')
     spend_cat = aliased(Category)
     spend_parent = aliased(Category)
 
     spend_stmt = (
         select(
-            Transaction.amount_paise,
+            func.sum(Transaction.amount_paise).label("amount_paise"),
             Transaction.category_id,
             spend_cat.name.label("cat_name"),
             spend_cat.color.label("cat_color"),
@@ -666,48 +740,59 @@ def compute_cashflow_waterfall(
             Transaction.date.between(start_date, end_date),
         )
     )
-    if inv_transfer_cat_id is not None:
+    if excluded_spend_ids:
         spend_stmt = spend_stmt.where(
             or_(
                 Transaction.category_id.is_(None),
-                Transaction.category_id != inv_transfer_cat_id,
+                ~Transaction.category_id.in_(excluded_spend_ids),
             )
         )
+    spend_stmt = spend_stmt.group_by(
+        Transaction.category_id,
+        spend_cat.name,
+        spend_cat.color,
+        spend_cat.parent_id,
+        spend_parent.name,
+        spend_parent.color,
+    )
 
     spend_rows = session.execute(spend_stmt).all()
 
-    # Roll up expenses to parent categories
-    parent_spend_paise: dict[str, int] = defaultdict(int)
-    parent_colors: dict[str, str | None] = {}
-    parent_ids: dict[str, int | None] = {}
+    # Roll up expenses to parent categories keyed by id so active/archived homonyms stay distinct.
+    parent_spend_paise: dict[int | None, int] = defaultdict(int)
+    parent_names: dict[int | None, str] = {}
+    parent_colors: dict[int | None, str | None] = {}
 
     for row in spend_rows:
         amt = int(row.amount_paise)
+        p_id: int | None = row.parent_id if row.parent_id is not None else row.category_id
         p_name = row.parent_name or row.cat_name or "Uncategorized"
         p_color = row.parent_color or row.cat_color
-        p_id = row.parent_id or row.category_id
 
-        parent_spend_paise[p_name] += amt
-        if p_name not in parent_colors or parent_colors[p_name] is None:
-            parent_colors[p_name] = p_color
-        if p_name not in parent_ids:
-            parent_ids[p_name] = p_id
+        parent_spend_paise[p_id] += amt
+        if p_id not in parent_names:
+            parent_names[p_id] = p_name
+        if p_id not in parent_colors or parent_colors[p_id] is None:
+            parent_colors[p_id] = p_color
 
     total_living_expenses_paise = sum(parent_spend_paise.values())
 
-    # Sort parent categories by largest spend first (most negative)
-    sorted_parents = sorted(parent_spend_paise.items(), key=lambda x: x[1])
+    # Sort parent categories by largest spend first (most negative, deterministic tiebreak)
+    sorted_parents = sorted(
+        parent_spend_paise.items(),
+        key=lambda x: (x[1], parent_names[x[0]], x[0] or 0),
+    )
     top_categories = sorted_parents[:5]
     other_categories = sorted_parents[5:]
 
     expense_category_items: list[WaterfallCategoryItem] = []
-    for name, amt in top_categories:
+    for p_id, amt in top_categories:
         expense_category_items.append(
             WaterfallCategoryItem(
-                category_id=parent_ids.get(name),
-                name=name,
+                category_id=p_id,
+                name=parent_names[p_id],
                 amount_paise=amt,
-                display_color=parent_colors.get(name),
+                display_color=parent_colors.get(p_id),
             )
         )
 
@@ -723,27 +808,18 @@ def compute_cashflow_waterfall(
         )
 
     # 4. Peer Net Lending / Repayments
-    peer_stmt = select(PeerEntry.amount_paise, PeerEntry.direction).where(
-        PeerEntry.user_id == user_id,
-        PeerEntry.date.between(start_date, end_date),
-    )
-    peer_entries = session.execute(peer_stmt).all()
-    total_you_gave = sum(int(amt) for amt, direction in peer_entries if direction == "you_gave")
-    total_you_got = sum(int(amt) for amt, direction in peer_entries if direction == "you_got")
-    peer_net_paise = total_you_got - total_you_gave  # Positive if net cash came in
-
-    # 5. Net Investment Transfers
-    # From system:investment_transfer category if recorded
-    inv_transfer_spend = 0
-    if inv_transfer_cat_id is not None:
-        inv_stmt = select(Transaction.amount_paise).where(
-            Transaction.user_id == user_id,
-            Transaction.category_id == inv_transfer_cat_id,
-            Transaction.confirmed_at.is_not(None),
-            Transaction.date.between(start_date, end_date),
+    gave_raw, got_raw = session.execute(
+        select(
+            func.sum(case((PeerEntry.direction == "you_gave", PeerEntry.amount_paise), else_=0)),
+            func.sum(case((PeerEntry.direction == "you_got", PeerEntry.amount_paise), else_=0)),
+        ).where(
+            PeerEntry.user_id == user_id,
+            PeerEntry.date.between(start_date, end_date),
         )
-        inv_transfer_spend = sum(session.scalars(inv_stmt).all() or [0])
+    ).one()
+    peer_net_paise = int(got_raw or 0) - int(gave_raw or 0)  # Positive if net cash came in
 
+    # 5. Net Investment Transfers ("Investments & Savings" + its excluded children)
     if inv_transfer_spend != 0:
         investment_transfers_paise = inv_transfer_spend
     else:
@@ -754,10 +830,12 @@ def compute_cashflow_waterfall(
         net_deployed_paise = int(round(sum(t.amount for t in in_window_trades) * 100))
         investment_transfers_paise = -net_deployed_paise
 
-    # 6. Net Liquid Surplus
+    # 6. Net Liquid Surplus (exact single-paisa reconciliation across living + excluded)
     net_liquid_surplus_paise = (
         gross_income_paise
+        + excluded_income_paise
         + total_living_expenses_paise
+        + excluded_spend_paise
         + peer_net_paise
         + investment_transfers_paise
     )
@@ -778,6 +856,20 @@ def compute_cashflow_waterfall(
         )
     )
 
+    if excluded_income_paise != 0:
+        idx += 1
+        running_level += excluded_income_paise
+        steps.append(
+            WaterfallStep(
+                step_index=idx,
+                label="Capital Inflows & Redemptions",
+                amount_paise=excluded_income_paise,
+                cumulative_paise=running_level,
+                kind="excluded_income",
+                display_color="#0e9488",
+            )
+        )
+
     for item in expense_category_items:
         idx += 1
         running_level += item.amount_paise
@@ -789,6 +881,20 @@ def compute_cashflow_waterfall(
                 cumulative_paise=running_level,
                 kind="expense",
                 display_color=item.display_color or "#ef4444",
+            )
+        )
+
+    if excluded_spend_paise != 0:
+        idx += 1
+        running_level += excluded_spend_paise
+        steps.append(
+            WaterfallStep(
+                step_index=idx,
+                label="Taxes & Excluded Outflows",
+                amount_paise=excluded_spend_paise,
+                cumulative_paise=running_level,
+                kind="excluded_spend",
+                display_color="#0e9488",
             )
         )
 
@@ -838,7 +944,9 @@ def compute_cashflow_waterfall(
         start_date=start_date,
         end_date=end_date,
         gross_income_paise=gross_income_paise,
+        excluded_income_paise=excluded_income_paise,
         total_living_expenses_paise=total_living_expenses_paise,
+        excluded_spend_paise=excluded_spend_paise,
         expense_categories=expense_category_items,
         peer_net_paise=peer_net_paise,
         investment_transfers_paise=investment_transfers_paise,

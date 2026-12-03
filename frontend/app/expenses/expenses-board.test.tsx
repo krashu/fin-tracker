@@ -5,10 +5,12 @@ import { renderWithProviders, screen, waitFor, within } from "@/tests/helpers/te
 import { server } from "@/tests/mocks/server";
 import { buildCategory, buildTransaction } from "@/tests/helpers/factories";
 
+let mockSearchParams = new URLSearchParams();
+
 // Decouple from the board's header widgets (the month navigator, summary strip and filter
 // row): none is under test, and rendering them costs most of this file's run time.
 vi.mock("next/navigation", () => ({
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => mockSearchParams,
   useRouter: () => ({ push: vi.fn() }),
 }));
 vi.mock("./filter-row", async (importOriginal) => ({
@@ -149,5 +151,26 @@ describe("ExpensesBoard (app/expenses/expenses-board.tsx)", () => {
 
     expect(asked).toBe(1);
     expect(screen.queryByRole("region", { name: "Apply to past rows" })).not.toBeInTheDocument();
+  });
+
+  it("syncs URL type param on initial render and resets to spending when cleared", async () => {
+    const requestedTypes: string[] = [];
+    server.use(
+      http.get("*/api/v1/categories", () => HttpResponse.json(categories)),
+      http.get("*/api/v1/transactions", ({ request }) => {
+        const url = new URL(request.url);
+        requestedTypes.push(url.searchParams.get("transaction_type") ?? "");
+        return HttpResponse.json([]);
+      }),
+    );
+
+    mockSearchParams = new URLSearchParams("type=income");
+    const { rerender } = renderWithProviders(<ExpensesBoard />);
+    await waitFor(() => expect(requestedTypes).toContain("income"));
+
+    mockSearchParams = new URLSearchParams();
+    rerender(<ExpensesBoard />);
+    await waitFor(() => expect(requestedTypes).toContain("spend"));
+    mockSearchParams = new URLSearchParams();
   });
 });

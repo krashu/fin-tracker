@@ -265,8 +265,12 @@ def test_cashflow_waterfall_decomposition(session: Session, user: User) -> None:
 
     # Categories
     cat_salary = Category(user_id=user.id, name="Salary", kind="income", color="#10b981")
-    cat_food = Category(user_id=user.id, name="Food & Dining", kind="spend", color="#f43f5e")
-    cat_rent = Category(user_id=user.id, name="Housing Rent", kind="spend", color="#e11d48")
+    cat_food = Category(
+        user_id=user.id, name="Food & Dining", kind="spend", color="#f43f5e", nature="variable"
+    )
+    cat_rent = Category(
+        user_id=user.id, name="Housing Rent", kind="spend", color="#e11d48", nature="variable"
+    )
     inv_transfer_cat = get_or_create_investment_transfer_category(session, user_id=user.id)
     session.add_all([cat_salary, cat_food, cat_rent])
     session.flush()
@@ -397,3 +401,53 @@ def test_cashflow_waterfall_fiscal_year(session: Session, user: User) -> None:
     assert wf_fy25.start_date == date(2025, 4, 1)
     assert wf_fy25.end_date == date(2026, 3, 31)
     assert wf_fy25.gross_income_paise == 5_000_000
+
+
+def test_cashflow_waterfall_keeps_same_named_active_and_archived_roots_separate(
+    session: Session, user: User
+) -> None:
+    """Distinct root ids (archived vs active sharing a name) remain separate expense categories."""
+    bank = _make_account(
+        session, user, name="HDFC Bank", account_type="bank", opening_balance_paise=0
+    )
+    archived_travel = Category(
+        user_id=user.id,
+        name="Travel",
+        kind="spend",
+        color="#0e97c4",
+        nature="variable",
+        archived_at=clock.naive_utcnow(),
+    )
+    active_travel = Category(
+        user_id=user.id,
+        name="Travel",
+        kind="spend",
+        color="#2a78d6",
+        nature="variable",
+    )
+    session.add_all([archived_travel, active_travel])
+    session.flush()
+
+    _make_txn(
+        session,
+        user,
+        bank,
+        txn_date=date(2026, 2, 10),
+        amount_paise=-150_000,
+        txn_type="spend",
+        category_id=archived_travel.id,
+    )
+    _make_txn(
+        session,
+        user,
+        bank,
+        txn_date=date(2026, 3, 10),
+        amount_paise=-250_000,
+        txn_type="spend",
+        category_id=active_travel.id,
+    )
+
+    wf = compute_cashflow_waterfall(session, user_id=user.id, year=2026, year_type="calendar")
+    assert len(wf.expense_categories) == 2
+    by_id = {c.category_id: c.amount_paise for c in wf.expense_categories}
+    assert by_id == {active_travel.id: -250_000, archived_travel.id: -150_000}

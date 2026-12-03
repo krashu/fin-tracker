@@ -37,11 +37,109 @@ import { Eyebrow } from "@/components/ui/eyebrow";
 import { useAvailableYears } from "@/components/dashboard/use-available-years";
 import {
   getCashflowWaterfall,
+  type WaterfallStep,
   type YearType,
 } from "@/lib/api/client";
 import { compactINR, formatINR } from "@/lib/format";
 import { currentYear } from "@/lib/period";
 import { cn } from "@/lib/utils";
+
+/**
+ * Transform API waterfall steps into Recharts `[minRupees, maxRupees]` bars while
+ * consolidating >5 living `expense` categories into Top 5 + "Other Living" and
+ * keeping excluded flows (`excluded_income` / `excluded_spend`) untouched.
+ */
+export function buildWaterfallChartData(steps: WaterfallStep[]) {
+  if (steps.length === 0) return [];
+
+  let processedSteps = steps;
+  const expenseSteps = steps.filter((s) => s.kind === "expense");
+  const hasBackendResidual = expenseSteps.some(
+    (s) => s.label === "Other Living Expenses",
+  );
+  if (
+    expenseSteps.length > 5 &&
+    !(hasBackendResidual && expenseSteps.length <= 6)
+  ) {
+    const sortedExp = [...expenseSteps].sort(
+      (a, b) => a.amount_paise - b.amount_paise,
+    );
+    const top5Ids = new Set(sortedExp.slice(0, 5).map((e) => e.step_index));
+    const otherExpenses = sortedExp.slice(5);
+    const otherAmount = otherExpenses.reduce((sum, e) => sum + e.amount_paise, 0);
+
+    let runningCum = 0;
+    const newSteps: WaterfallStep[] = [];
+    let otherAdded = false;
+
+    for (const s of steps) {
+      if (s.kind === "expense") {
+        if (top5Ids.has(s.step_index)) {
+          runningCum += s.amount_paise;
+          newSteps.push({ ...s, step_index: newSteps.length, cumulative_paise: runningCum });
+        } else if (!otherAdded) {
+          runningCum += otherAmount;
+          newSteps.push({
+            step_index: newSteps.length,
+            label: "Other Living",
+            amount_paise: otherAmount,
+            cumulative_paise: runningCum,
+            kind: "expense",
+            display_color: "#94a3b8",
+          });
+          otherAdded = true;
+        }
+      } else if (s.kind === "surplus") {
+        newSteps.push({ ...s, step_index: newSteps.length, cumulative_paise: runningCum });
+      } else {
+        runningCum += s.amount_paise;
+        newSteps.push({ ...s, step_index: newSteps.length, cumulative_paise: runningCum });
+      }
+    }
+    processedSteps = newSteps;
+  }
+
+  let prevCumPaise = 0;
+  return processedSteps.map((s) => {
+    let startPaise: number;
+    let endPaise: number;
+
+    if (s.kind === "surplus") {
+      startPaise = 0;
+      endPaise = s.cumulative_paise;
+    } else {
+      startPaise = prevCumPaise;
+      endPaise = s.cumulative_paise;
+      prevCumPaise = s.cumulative_paise;
+    }
+
+    const minRupees = Math.min(startPaise, endPaise) / 100;
+    const maxRupees = Math.max(startPaise, endPaise) / 100;
+
+    return {
+      label: s.label,
+      range: [minRupees, maxRupees],
+      signed_amount_paise: s.amount_paise,
+      cumulative_paise: s.cumulative_paise,
+      kind: s.kind,
+      color:
+        s.display_color ||
+        (s.kind === "income"
+          ? "#10b981"
+          : s.kind === "excluded_income" || s.kind === "excluded_spend"
+          ? "#0e9488"
+          : s.kind === "surplus"
+          ? s.cumulative_paise >= 0
+            ? "#06b6d4"
+            : "#f59e0b"
+          : s.kind === "investment"
+          ? "#3b82f6"
+          : s.amount_paise < 0
+          ? "#ef4444"
+          : "#10b981"),
+    };
+  });
+}
 
 const CHART_CONFIG = {
   amount: { label: "Cashflow", color: "#3b82f6" },
@@ -117,96 +215,12 @@ export function CashflowWaterfallCard({
   const steps = data?.steps ?? [];
 
   // Transform steps into waterfall stacked segments [base, amount]
-  // Consolidates living expenses into Top 5 + Other Living if >5 expense categories
-  const chartData = useMemo(() => {
-    if (steps.length === 0) return [];
-
-    let processedSteps = steps;
-    const expenseSteps = steps.filter((s) => s.kind === "expense");
-    if (expenseSteps.length > 5) {
-      const sortedExp = [...expenseSteps].sort(
-        (a, b) => Math.abs(b.amount_paise) - Math.abs(a.amount_paise),
-      );
-      const top5 = new Set(sortedExp.slice(0, 5).map((e) => e.label));
-      const otherExpenses = sortedExp.slice(5);
-      const otherAmount = otherExpenses.reduce((sum, e) => sum + e.amount_paise, 0);
-
-      let runningCum = 0;
-      const newSteps: typeof steps = [];
-      let otherAdded = false;
-
-      for (const s of steps) {
-        if (s.kind === "income") {
-          runningCum += s.amount_paise;
-          newSteps.push({ ...s, step_index: newSteps.length, cumulative_paise: runningCum });
-        } else if (s.kind === "expense") {
-          if (top5.has(s.label)) {
-            runningCum += s.amount_paise;
-            newSteps.push({ ...s, step_index: newSteps.length, cumulative_paise: runningCum });
-          } else if (!otherAdded) {
-            runningCum += otherAmount;
-            newSteps.push({
-              step_index: newSteps.length,
-              label: "Other Living",
-              amount_paise: otherAmount,
-              cumulative_paise: runningCum,
-              kind: "expense",
-              display_color: "#94a3b8",
-            });
-            otherAdded = true;
-          }
-        } else if (s.kind === "surplus") {
-          newSteps.push({ ...s, step_index: newSteps.length, cumulative_paise: runningCum });
-        } else {
-          runningCum += s.amount_paise;
-          newSteps.push({ ...s, step_index: newSteps.length, cumulative_paise: runningCum });
-        }
-      }
-      processedSteps = newSteps;
-    }
-
-    let prevCumPaise = 0;
-    return processedSteps.map((s) => {
-      let startPaise: number;
-      let endPaise: number;
-
-      if (s.kind === "surplus") {
-        startPaise = 0;
-        endPaise = s.cumulative_paise;
-      } else {
-        startPaise = prevCumPaise;
-        endPaise = s.cumulative_paise;
-        prevCumPaise = s.cumulative_paise;
-      }
-
-      const minRupees = Math.min(startPaise, endPaise) / 100;
-      const maxRupees = Math.max(startPaise, endPaise) / 100;
-
-      return {
-        label: s.label,
-        range: [minRupees, maxRupees],
-        signed_amount_paise: s.amount_paise,
-        cumulative_paise: s.cumulative_paise,
-        kind: s.kind,
-        color:
-          s.display_color ||
-          (s.kind === "income"
-            ? "#10b981"
-            : s.kind === "surplus"
-            ? s.cumulative_paise >= 0
-              ? "#06b6d4"
-              : "#f59e0b"
-            : s.kind === "investment"
-            ? "#3b82f6"
-            : s.amount_paise < 0
-            ? "#ef4444"
-            : "#10b981"),
-      };
-    });
-  }, [steps]);
+  const chartData = useMemo(() => buildWaterfallChartData(steps), [steps]);
 
   const grossIncome = data?.gross_income_paise ?? 0;
+  const excludedIncome = data?.excluded_income_paise ?? 0;
   const livingExpenses = data?.total_living_expenses_paise ?? 0;
+  const excludedSpend = data?.excluded_spend_paise ?? 0;
   const netSurplus = data?.net_liquid_surplus_paise ?? 0;
 
   // Dynamic vertical height scaling to eliminate vertical bar cramping
@@ -221,6 +235,16 @@ export function CashflowWaterfallCard({
         </Sensitive>
       </div>
 
+      {excludedIncome !== 0 ? (
+        <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+          <span className="text-muted-foreground font-normal">Capital Inflows:</span>
+          <Sensitive className="text-teal-600 dark:text-teal-400">
+            {excludedIncome < 0 ? "−" : "+"}
+            {formatINR(Math.abs(excludedIncome))}
+          </Sensitive>
+        </div>
+      ) : null}
+
       <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
         <span className="text-muted-foreground font-normal">Living Spend:</span>
         <Sensitive className="text-rose-600 dark:text-rose-400">
@@ -228,6 +252,16 @@ export function CashflowWaterfallCard({
           {formatINR(Math.abs(livingExpenses))}
         </Sensitive>
       </div>
+
+      {excludedSpend !== 0 ? (
+        <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+          <span className="text-muted-foreground font-normal">Taxes &amp; Excluded:</span>
+          <Sensitive className="text-teal-600 dark:text-teal-400">
+            {excludedSpend < 0 ? "−" : "+"}
+            {formatINR(Math.abs(excludedSpend))}
+          </Sensitive>
+        </div>
+      ) : null}
 
       <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
         <span className="text-muted-foreground font-normal">Liquid Surplus:</span>

@@ -62,7 +62,7 @@ def _make_account(session: Session, user: User, **overrides: object) -> Account:
 
 
 def _make_category(session: Session, user: User, name: str = "Food") -> Category:
-    c = Category(color="#2a78d6", user_id=user.id, name=name)
+    c = Category(color="#2a78d6", user_id=user.id, name=name, nature="variable")
     session.add(c)
     session.flush()
     return c
@@ -130,24 +130,84 @@ def test_a_root_category_needs_a_color(session: Session) -> None:
     """ADR-0012 rule 7: ``ck_categories_root_has_color`` refuses a colourless root, and
     leaves an inheriting subcategory (``color IS NULL``) alone."""
     user = _make_user(session)
-    session.add(Category(user_id=user.id, name="X"))
+    session.add(Category(user_id=user.id, name="X", nature="variable"))
     with pytest.raises(IntegrityError):
         session.flush()
     session.rollback()
 
     user = _make_user(session)
-    root = Category(user_id=user.id, name="Food", color="#2a78d6")
+    root = Category(user_id=user.id, name="Food", color="#2a78d6", nature="variable")
     session.add(root)
     session.flush()
     session.add(Category(user_id=user.id, name="Coffee", parent_id=root.id))
     session.flush()
 
 
+def test_spend_root_requires_nature_check(session: Session) -> None:
+    """``ck_categories_spend_root_nature`` refuses a spend root without ``nature``,
+    while an inheriting spend subcategory (``nature IS NULL``) is valid."""
+    user = _make_user(session)
+    session.add(Category(user_id=user.id, name="NoNatureRoot", kind="spend", color="#2a78d6"))
+    with pytest.raises(IntegrityError):
+        session.flush()
+    session.rollback()
+
+    user = _make_user(session)
+    parent = Category(
+        user_id=user.id, name="Family", kind="spend", color="#2a78d6", nature="variable"
+    )
+    session.add(parent)
+    session.flush()
+    child = Category(user_id=user.id, name="Child", kind="spend", parent_id=parent.id, nature=None)
+    session.add(child)
+    session.flush()
+    assert child.nature is None
+
+
+def test_income_category_only_allows_null_or_excluded_nature(session: Session) -> None:
+    """``ck_categories_income_nature`` rejects ``fixed`` / ``variable`` on income categories."""
+    user = _make_user(session)
+    session.add(
+        Category(
+            user_id=user.id, name="BadIncome", kind="income", color="#008300", nature="variable"
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+    session.rollback()
+
+    user = _make_user(session)
+    earned = Category(user_id=user.id, name="Salary", kind="income", color="#008300", nature=None)
+    excl = Category(
+        user_id=user.id, name="Maturity", kind="income", color="#0e9488", nature="excluded"
+    )
+    session.add_all([earned, excl])
+    session.flush()
+    assert earned.nature is None
+    assert excl.nature == "excluded"
+
+
+def test_category_nature_enum_rejects_unknown(session: Session) -> None:
+    user = _make_user(session)
+    session.add(
+        Category(
+            user_id=user.id,
+            name="BadEnum",
+            kind="spend",
+            color="#2a78d6",
+            nature="discretionary",  # ty: ignore[invalid-argument-type]
+        )
+    )
+    with pytest.raises(StatementError):
+        session.commit()
+    session.rollback()
+
+
 def test_category_unique_name_per_user(session: Session) -> None:
     user = _make_user(session)
     _make_category(session, user, "Food")
     session.commit()
-    session.add(Category(color="#2a78d6", user_id=user.id, name="Food"))
+    session.add(Category(color="#2a78d6", user_id=user.id, name="Food", nature="variable"))
     with pytest.raises(IntegrityError):
         session.commit()
 
@@ -157,8 +217,8 @@ def test_category_same_name_different_user_ok(session: Session) -> None:
     u2 = _make_user(session, email="b@x")
     session.add_all(
         [
-            Category(color="#2a78d6", user_id=u1.id, name="Food"),
-            Category(color="#2a78d6", user_id=u2.id, name="Food"),
+            Category(color="#2a78d6", user_id=u1.id, name="Food", nature="variable"),
+            Category(color="#2a78d6", user_id=u2.id, name="Food", nature="variable"),
         ]
     )
     session.commit()
@@ -179,7 +239,9 @@ def test_category_same_name_different_kind_ok(session: Session) -> None:
     user = _make_user(session)
     session.add_all(
         [
-            Category(color="#2a78d6", user_id=user.id, name="Other", kind="spend"),
+            Category(
+                color="#2a78d6", user_id=user.id, name="Other", kind="spend", nature="variable"
+            ),
             Category(color="#2a78d6", user_id=user.id, name="Other", kind="income"),
         ]
     )

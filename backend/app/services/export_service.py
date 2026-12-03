@@ -201,6 +201,8 @@ def build_backup_zip(session: Session, *, user_id: UUID) -> bytes:
             c.color,
             c.archived_at,
             category_name_by_id.get(c.parent_id) if c.parent_id is not None else None,
+            c.nature,
+            c.icon,
         )
         for c in categories
     ]

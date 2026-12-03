@@ -20,10 +20,22 @@ import type { QueryClient } from "@tanstack/react-query";
  * `["candidates"]` is intentionally the bare prefix so it matches every
  * `["candidates", batchId]`.
  */
+/**
+ * Invalidate `/settings/categories` stats query (`txn_count`, averages, `rule_count`) without
+ * evicting the plain `["categories"]` picker cache.
+ */
+export function invalidateCategoryStats(qc: QueryClient): void {
+  qc.invalidateQueries({
+    queryKey: ["categories", { includeStats: true }],
+    exact: true,
+  });
+}
+
 export function invalidateRules(qc: QueryClient): void {
   qc.invalidateQueries({ queryKey: ["rules"] });
   qc.invalidateQueries({ queryKey: ["dashboards", "tagging-stats"] });
   qc.invalidateQueries({ queryKey: ["candidates"] });
+  invalidateCategoryStats(qc);
 }
 
 /**

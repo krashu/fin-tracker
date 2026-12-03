@@ -5,22 +5,24 @@ surface as 422 instead of silent no-ops. ``name`` is stripped and bounded
 to match ``Category.name`` (``String(64)``); SQLite does not enforce
 VARCHAR length, so the Pydantic gate is the only one until v2 Postgres.
 
-``CategoryRead`` exposes ``is_seeded`` so the UI can render a "default"
-badge, ``kind`` so pickers can show only spend or only income categories,
-and ``archived_at`` so clients can filter without re-querying. ``user_id``
-is intentionally omitted to keep the wire shape narrow (and to keep the
-single-user → multi-user v2 boundary clean).
+``CategoryRead`` exposes ``is_seeded`` (for telemetry/tests), ``kind`` so
+pickers can show only spend or only income categories, ``archived_at`` so
+clients can filter without re-querying, and optional roll-up statistics when
+``include_stats=true``. ``user_id`` is intentionally omitted to keep the wire
+shape narrow (and to keep the single-user → multi-user v2 boundary clean).
 
 ``role`` is the one fact about a category the backend owns and the frontend must
-not re-derive by matching names: the kind's fallback "Other" or the spend-kind
-Cashback (and its children). It is **required** on both read schemas, so an ORM row
-cannot be validated into one directly; every route builds them through
-``app.api.v1.categories``'s ``_reads`` (computed by
-:func:`app.services.category_service.category_roles`).
+not re-derive by matching names: the kind's fallback "Other", the spend-kind
+Cashback (and its children), or Investments & Savings (and its children). It is
+**required** on both read schemas, so an ORM row cannot be validated into one
+directly; every route builds them through ``app.api.v1.categories``'s ``_reads``
+(computed by :func:`app.services.category_service.category_roles`).
 
-``display_color`` (the category's own colour, else its parent's; ADR-0012 rule 7) is also
-computed server-side (:func:`app.services.category_colors.category_colors`) and never
-re-derived on the client; it is required on both read schemas and built in ``_reads``.
+``display_color`` (the category's own colour, else its parent's; ADR-0012 rule 7),
+``effective_nature`` (inherited 1-hop when ``nature`` is ``None``), and
+``display_icon`` (own icon, else parent's, else ``"tag"``) are also computed
+server-side and never re-derived on the client; all three are required on both
+read schemas and built in ``_reads``.
 
 ``kind`` (spend|income) is set at create and **immutable** thereafter —
 see ``CategoryUpdate``.
@@ -33,8 +35,9 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models import CategoryKindStr
+from app.models import CategoryKindStr, CategoryNatureStr
 from app.schemas._common import reject_null_name
+from app.services.category_icons import CATEGORY_ICON_SET
 from app.services.category_service import CategoryRoleStr
 
 # A category's color is an arbitrary ``#rrggbb`` hex (the frontend offers a
@@ -65,6 +68,18 @@ def _strip_name(value: str) -> str:
     return stripped
 
 
+def _normalize_icon(value: str | None) -> str | None:
+    """Lower-case + validate a curated category icon slug (or pass ``None`` to inherit/fallback)."""
+    if value is None:
+        return None
+    normalized = value.strip().lower()
+    if not normalized:
+        raise ValueError("icon must not be blank")
+    if normalized not in CATEGORY_ICON_SET:
+        raise ValueError(f"unknown category icon slug: {normalized}")
+    return normalized
+
+
 class CategoryCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -77,6 +92,12 @@ class CategoryCreate(BaseModel):
     color: str | None = None
     # Optional parent category ID (must be a top-level category with parent_id IS NULL).
     parent_id: int | None = None
+    # Classification nature: spend roots default to "variable" when omitted
+    # (null on spend root -> 422); income allows only null (earned) or "excluded";
+    # subcategories with null inherit 1-hop.
+    nature: CategoryNatureStr | None = None
+    # Curated icon slug from CATEGORY_ICON_SLUGS; null or omitted inherits or falls back to "tag".
+    icon: str | None = None
 
     @field_validator("name", mode="after")
     @classmethod
@@ -87,6 +108,11 @@ class CategoryCreate(BaseModel):
     @classmethod
     def _color(cls, v: str | None) -> str | None:
         return _normalize_color(v)
+
+    @field_validator("icon", mode="after")
+    @classmethod
+    def _icon(cls, v: str | None) -> str | None:
+        return _normalize_icon(v)
 
 
 class CategoryRead(BaseModel):
@@ -101,6 +127,16 @@ class CategoryRead(BaseModel):
     display_color: str
     parent_id: int | None = None
     role: CategoryRoleStr | None
+    nature: CategoryNatureStr | None
+    effective_nature: CategoryNatureStr | None
+    icon: str | None
+    display_icon: str
+    txn_count: int | None = None
+    direct_txn_count: int | None = None
+    trailing_12m_avg_paise: int | None = None
+    trailing_3m_avg_paise: int | None = None
+    rule_count: int | None = None
+    direct_rule_count: int | None = None
 
 
 class CategoryTreeRead(BaseModel):
@@ -117,6 +153,16 @@ class CategoryTreeRead(BaseModel):
     display_color: str
     parent_id: int | None = None
     role: CategoryRoleStr | None
+    nature: CategoryNatureStr | None
+    effective_nature: CategoryNatureStr | None
+    icon: str | None
+    display_icon: str
+    txn_count: int | None = None
+    direct_txn_count: int | None = None
+    trailing_12m_avg_paise: int | None = None
+    trailing_3m_avg_paise: int | None = None
+    rule_count: int | None = None
+    direct_rule_count: int | None = None
     subcategories: list[CategoryRead] = Field(default_factory=list)
 
 
@@ -160,6 +206,8 @@ class CategoryUpdate(BaseModel):
     color: str | None = None
     # Optional parent category ID (can be set to null to promote to root).
     parent_id: int | None = None
+    nature: CategoryNatureStr | None = None
+    icon: str | None = None
 
     @field_validator("name", mode="after")
     @classmethod
@@ -172,8 +220,30 @@ class CategoryUpdate(BaseModel):
         # Explicit null is allowed here (a subcategory inherits again), unlike name.
         return _normalize_color(v)
 
+    @field_validator("icon", mode="after")
+    @classmethod
+    def _icon(cls, v: str | None) -> str | None:
+        return _normalize_icon(v)
+
 
 class CategoryPaletteRead(BaseModel):
     """``GET /categories/palette``: the colours the app hands out, in slot order."""
 
     colors: list[str]
+
+
+class CategoryMergeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_category_id: int = Field(gt=0)
+    merge_children: bool = False
+
+
+class CategoryMergeRead(BaseModel):
+    source_category_id: int
+    target_category_id: int
+    archived_category_ids: list[int]
+    reparented_child_ids: list[int]
+    moved_transaction_count: int
+    moved_pre_link_count: int
+    merged_rule_count: int

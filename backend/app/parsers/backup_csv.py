@@ -33,15 +33,16 @@ from datetime import date as date_t
 from typing import cast, get_args
 
 from app.models.account import AccountTypeStr, CurrencyStr
-from app.models.category import CategoryKindStr
+from app.models.category import CategoryKindStr, CategoryNatureStr
 from app.models.transaction import TransactionSourceStr, TransactionTypeStr
 from app.parsers.base import ParserError
 from app.schemas.transactions import sign_error
+from app.services.category_icons import is_valid_category_icon
 
 # --- Backup schema (single source of truth; the exporter imports these) --------------------
 # Stamped into metadata.json by the exporter. The importer accepts only this version: the
 # format is versioned so an older or newer zip is refused rather than guessed at (PRD §F10).
-BACKUP_FORMAT_VERSION = 3
+BACKUP_FORMAT_VERSION = 4
 METADATA_JSON = "metadata.json"
 ACCOUNTS_CSV = "accounts.csv"
 CATEGORIES_CSV = "categories.csv"
@@ -56,7 +57,7 @@ ACCOUNT_COLUMNS = (
     "currency",
     "archived_at",
 )
-CATEGORY_COLUMNS = ("name", "kind", "color", "archived_at", "parent_name")
+CATEGORY_COLUMNS = ("name", "kind", "color", "archived_at", "parent_name", "nature", "icon")
 TRANSACTION_COLUMNS = (
     "date",
     "account_name",
@@ -97,6 +98,7 @@ _VERSION_MESSAGE = "unsupported backup format version; export a new backup from 
 
 _ACCOUNT_TYPES = frozenset(get_args(AccountTypeStr))
 _CATEGORY_KINDS = frozenset(get_args(CategoryKindStr))
+_CATEGORY_NATURES = frozenset(get_args(CategoryNatureStr))
 _TXN_TYPES = frozenset(get_args(TransactionTypeStr))
 _SOURCES = frozenset(get_args(TransactionSourceStr))
 _LAST4_RE = re.compile(r"^\d{4}$")
@@ -123,6 +125,8 @@ class ParsedBackupCategory:
     color: str | None
     archived_at: datetime | None
     parent_name: str | None = None
+    nature: CategoryNatureStr | None = None
+    icon: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +368,18 @@ def _parse_category_row(row: dict[str, str | None], line_no: int) -> ParsedBacku
         if not _HEX_COLOR_RE.match(color):
             color = None  # cosmetic — revert to the NULL default rather than reject
     parent_name = _get(row, "parent_name")
+    nature_raw = _get(row, "nature")
+    nature: CategoryNatureStr | None = None
+    if nature_raw is not None:
+        nature_low = nature_raw.lower()
+        if nature_low in _CATEGORY_NATURES and (kind == "spend" or nature_low == "excluded"):
+            nature = cast("CategoryNatureStr", nature_low)
+    icon_raw = _get(row, "icon")
+    icon: str | None = None
+    if icon_raw is not None:
+        icon_low = icon_raw.lower()
+        if is_valid_category_icon(icon_low):
+            icon = icon_low
     return ParsedBackupCategory(
         line_no=line_no,
         name=name,
@@ -371,6 +387,8 @@ def _parse_category_row(row: dict[str, str | None], line_no: int) -> ParsedBacku
         color=color,
         archived_at=_parse_dt(_get(row, "archived_at")),
         parent_name=parent_name,
+        nature=nature,
+        icon=icon,
     )
 
 

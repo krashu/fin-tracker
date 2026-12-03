@@ -179,6 +179,8 @@ export type StatementIssuer = {
  * immutable thereafter (the backend has no PATCH kind). */
 export type CategoryKind = "spend" | "income";
 
+export type CategoryNature = "fixed" | "variable" | "excluded";
+
 /** A user-picked `#rrggbb` hex color for a category's dot/bar (the backend
  * validates and lower-cases it). `null` only on a subcategory, which inherits
  * its parent's hue; a root always has one (ADR-0012 rule 7). A plain string
@@ -186,9 +188,9 @@ export type CategoryKind = "spend" | "income";
 export type CategoryColor = string;
 
 /** What a category is to the app, computed server-side (`category_roles`): the
- * kind's fallback "Other" (never archived or renamed, ADR-0012 rule 8) or the
- * spend-kind Cashback and its children (ADR-0013). The frontend branches on this
- * and never matches category names. */
+ * kind's fallback "Other" (never archived or renamed, ADR-0012 rule 8), the
+ * spend-kind Cashback and its children (ADR-0013), or Investments & Savings.
+ * The frontend branches on this and never matches category names. */
 export type CategoryRole = "fallback" | "cashback" | "investment_transfer";
 
 export type CategoryRead = {
@@ -202,6 +204,16 @@ export type CategoryRead = {
   display_color: CategoryColor;
   parent_id: number | null;
   role: CategoryRole | null;
+  nature: CategoryNature | null;
+  effective_nature: CategoryNature | null;
+  icon: string | null;
+  display_icon: string;
+  txn_count?: number | null;
+  direct_txn_count?: number | null;
+  trailing_12m_avg_paise?: number | null;
+  trailing_3m_avg_paise?: number | null;
+  rule_count?: number | null;
+  direct_rule_count?: number | null;
 };
 
 /** Shape of a `GET /categories?tree=true` row — see `listCategoryTree`. Kept
@@ -559,10 +571,14 @@ export function getCategoryPalette(): Promise<CategoryPalette> {
 
 export function listCategories(params?: {
   kind?: CategoryKind;
+  includeStats?: boolean;
 }): Promise<CategoryRead[]> {
   const qs = new URLSearchParams();
   if (params?.kind) {
     qs.set("kind", params.kind);
+  }
+  if (params?.includeStats) {
+    qs.set("include_stats", "true");
   }
   const s = qs.toString();
   return request<CategoryRead[]>(`/categories${s ? `?${s}` : ""}`);
@@ -640,13 +656,32 @@ export function deleteAccount(id: number): Promise<void> {
 export type CategoryCreate = {
   name: string;
   kind?: CategoryKind;
-  color?: CategoryColor;
+  color?: CategoryColor | null;
   parent_id?: number | null;
+  nature?: CategoryNature | null;
+  icon?: string | null;
 };
 export type CategoryUpdate = {
   name?: string;
   color?: CategoryColor | null;
   parent_id?: number | null;
+  nature?: CategoryNature | null;
+  icon?: string | null;
+};
+
+export type CategoryMergeRequest = {
+  target_category_id: number;
+  merge_children?: boolean;
+};
+
+export type CategoryMergeRead = {
+  source_category_id: number;
+  target_category_id: number;
+  archived_category_ids: number[];
+  reparented_child_ids: number[];
+  moved_transaction_count: number;
+  moved_pre_link_count: number;
+  merged_rule_count: number;
 };
 
 export function createCategory(body: CategoryCreate): Promise<CategoryRead> {
@@ -662,6 +697,16 @@ export function patchCategory(
 ): Promise<CategoryRead> {
   return request<CategoryRead>(`/categories/${id}`, {
     method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export function mergeCategory(
+  id: number,
+  body: CategoryMergeRequest,
+): Promise<CategoryMergeRead> {
+  return request<CategoryMergeRead>(`/categories/${id}/merge`, {
+    method: "POST",
     body: JSON.stringify(body),
   });
 }
@@ -1506,6 +1551,8 @@ export type PeriodTotalsResponse = {
   income_paise: number;
   expense_paise: number;
   net_paise: number;
+  excluded_income_paise?: number;
+  excluded_spend_paise?: number;
 };
 
 export function listPeriodTotals(params: {
@@ -1596,6 +1643,10 @@ export type OverviewResponse = {
   fronted_card_usage_paise: number;
   peer_receivables_paise?: number;
   peer_payables_paise?: number;
+  excluded_income_paise?: number;
+  excluded_spend_paise?: number;
+  trailing_12m_avg_paise?: number;
+  monthly_baseline_paise?: number;
 };
 
 export function getOverview(params: {
@@ -2344,7 +2395,14 @@ export interface WaterfallStep {
   label: string;
   amount_paise: number;
   cumulative_paise: number;
-  kind: "income" | "expense" | "peer" | "investment" | "surplus";
+  kind:
+    | "income"
+    | "excluded_income"
+    | "expense"
+    | "excluded_spend"
+    | "peer"
+    | "investment"
+    | "surplus";
   display_color: string | null;
 }
 
@@ -2354,7 +2412,9 @@ export interface CashflowWaterfallResponse {
   start_date: string;
   end_date: string;
   gross_income_paise: number;
+  excluded_income_paise?: number;
   total_living_expenses_paise: number;
+  excluded_spend_paise?: number;
   expense_categories: WaterfallCategoryItem[];
   peer_net_paise: number;
   investment_transfers_paise: number;

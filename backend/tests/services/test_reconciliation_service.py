@@ -432,7 +432,9 @@ def test_auto_link_moves_each_legs_category_to_pre_link(
     """ADR-0002 rule 9: the link clears each leg's category into ``pre_link_category_id``
     (a pair belongs to no category)."""
     bank, cc = _make_bank_and_cc(session, user.id)
-    spend_cat = Category(color="#2a78d6", user_id=user.id, name="Bills", kind="spend")
+    spend_cat = Category(
+        color="#2a78d6", user_id=user.id, name="Bills", kind="spend", nature="variable"
+    )
     income_cat = Category(color="#2a78d6", user_id=user.id, name="Salary", kind="income")
     session.add_all([spend_cat, income_cat])
     session.commit()

@@ -14,13 +14,15 @@ of services).
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, aliased
 
-from app.models import Category, CategoryKindStr, TransactionTypeStr
+from app.models import Category, CategoryKindStr, CategoryNatureStr, TransactionTypeStr
+from app.services.category_icons import DEFAULT_CATEGORY_ICON
 
 # The per-kind fallback bucket (PRD §F5): an unarchivable, unrenameable root, one
 # active per kind (ADR-0012 rule 8). Resolved by NAME + kind. Named here so the
@@ -35,9 +37,9 @@ FALLBACK_CATEGORY_NAME = "Other"
 # cashback credit is staged like any other positive spend.
 CASHBACK_CATEGORY_NAME = "Cashback"
 
-# Spend Seam (Milestone 1 Step 3): system category for bank debits funding investments.
-# Excluded from living expense aggregates in dashboards and overview.
-INVESTMENT_TRANSFER_CATEGORY_NAME = "system:investment_transfer"
+# Spend Seam (Milestone 1 Step 3 / taxonomy plan): category for bank debits funding
+# investments. Excluded from living expense aggregates in dashboards and overview.
+INVESTMENT_TRANSFER_CATEGORY_NAME = "Investments & Savings"
 
 # What a category *is* to the app, computed here and sent on the wire as
 # ``CategoryRead.role`` so the frontend never matches names (ADR-0012 rules 6 and 8,
@@ -58,17 +60,18 @@ def is_fallback_category(category: Category) -> bool:
 
 
 def is_system_category(category: Category) -> bool:
-    """True for protected system categories like system:investment_transfer."""
-    return category.name == INVESTMENT_TRANSFER_CATEGORY_NAME or category.name.startswith("system:")
+    """True for legacy protected ``system:*`` categories."""
+    return category.name.startswith("system:")
 
 
 def get_or_create_investment_transfer_category(session: Session, *, user_id: UUID) -> Category:
-    """Return the system:investment_transfer category for user_id, creating it if absent."""
+    """Return the active "Investments & Savings" category for user_id, creating it if absent."""
     cat = session.scalar(
         select(Category).where(
             Category.user_id == user_id,
             Category.name == INVESTMENT_TRANSFER_CATEGORY_NAME,
             Category.kind == "spend",
+            Category.archived_at.is_(None),
         )
     )
     if cat is not None:
@@ -78,7 +81,9 @@ def get_or_create_investment_transfer_category(session: Session, *, user_id: UUI
         name=INVESTMENT_TRANSFER_CATEGORY_NAME,
         kind="spend",
         is_seeded=True,
-        color="#64748b",
+        color="#008300",
+        nature="excluded",
+        icon="trending-up",
         parent_id=None,
     )
     session.add(cat)
@@ -106,6 +111,8 @@ def get_or_create_fallback_category(
         kind=kind,
         is_seeded=True,
         color="#94a3b8",
+        nature="variable" if kind == "spend" else None,
+        icon=DEFAULT_CATEGORY_ICON,
         parent_id=None,
     )
     session.add(cat)
@@ -119,7 +126,7 @@ def category_role(
     """The role of one category row; the pure rule behind :func:`category_roles`.
 
     ``fallback`` is checked first (the names differ, so they never overlap).
-    ``investment_transfer`` is checked next for system investment transfer category.
+    ``investment_transfer`` matches spend-kind "Investments & Savings" or its children.
     ``cashback`` is the spend-kind "Cashback" or a child of it, whatever the
     parent's archive state: the Python twin of the SQL ``is_cashback`` predicate in
     the credit-card YTD block of :mod:`app.api.v1.dashboards` (ADR-0013 rule 4).
@@ -128,34 +135,55 @@ def category_role(
     """
     if name == FALLBACK_CATEGORY_NAME:
         return "fallback"
-    if name == INVESTMENT_TRANSFER_CATEGORY_NAME:
+    if kind == "spend" and INVESTMENT_TRANSFER_CATEGORY_NAME in (name, parent_name):
         return "investment_transfer"
     if kind == "spend" and CASHBACK_CATEGORY_NAME in (name, parent_name):
         return "cashback"
     return None
 
 
+def load_user_categories(session: Session, *, user_id: UUID) -> list[Category]:
+    """Load all category rows owned by ``user_id`` (archived included), ordered by id."""
+    return list(
+        session.scalars(select(Category).where(Category.user_id == user_id).order_by(Category.id))
+    )
+
+
+def round_paise_div(numerator: int, denominator: int) -> int:
+    """Divide integer paise cleanly using Decimal ROUND_HALF_EVEN (never float)."""
+    return int(
+        (Decimal(numerator) / Decimal(denominator)).to_integral_value(rounding=ROUND_HALF_EVEN)
+    )
+
+
 def category_roles(
-    session: Session, *, categories: Sequence[Category], user_id: UUID
+    session: Session,
+    *,
+    categories: Sequence[Category],
+    user_id: UUID,
+    rows: Sequence[Category] | None = None,
 ) -> dict[int, CategoryRoleStr | None]:
     """The role of each of ``categories``, keyed by category id.
 
-    One query resolves the parents' names. It has no ``archived_at`` filter on
-    purpose: a child of an archived Cashback is still cashback (see
-    :func:`category_role`). ``user_id`` is restated per ADR-0003 even though the
-    ids come from the user's own rows.
+    One query resolves the parents' names (or zero extra queries when ``rows``
+    is supplied). No ``archived_at`` filter on purpose: a child of an archived
+    Cashback is still cashback (see :func:`category_role`). ``user_id`` is
+    restated per ADR-0003 even though the ids come from the user's own rows.
     """
     parent_ids = {c.parent_id for c in categories if c.parent_id is not None}
     parent_names: dict[int, str] = {}
     if parent_ids:
-        parent_names = {
-            pid: pname
-            for pid, pname in session.execute(
-                select(Category.id, Category.name).where(
-                    Category.id.in_(parent_ids), Category.user_id == user_id
+        if rows is not None:
+            parent_names = {r.id: r.name for r in rows if r.id in parent_ids}
+        else:
+            parent_names = {
+                pid: pname
+                for pid, pname in session.execute(
+                    select(Category.id, Category.name).where(
+                        Category.id.in_(parent_ids), Category.user_id == user_id
+                    )
                 )
-            )
-        }
+            }
     return {
         c.id: category_role(
             name=c.name,
@@ -277,3 +305,104 @@ def default_category_id(
             Category.archived_at.is_(None),
         )
     )
+
+
+def _resolve_effective_natures(
+    rows: Sequence[Category], *, kind: CategoryKindStr | None = None
+) -> dict[int, CategoryNatureStr | None]:
+    own: dict[int, CategoryNatureStr | None] = {r.id: r.nature for r in rows}
+    return {
+        r.id: (
+            r.nature
+            if r.nature is not None
+            else (own.get(r.parent_id) if r.parent_id is not None else None)
+        )
+        for r in rows
+        if kind is None or r.kind == kind
+    }
+
+
+def category_natures(
+    session: Session, *, user_id: UUID, rows: Sequence[Category] | None = None
+) -> dict[int, CategoryNatureStr | None]:
+    """Map every category id owned by ``user_id`` (archived included) to its effective nature.
+
+    A row with an explicit ``nature`` keeps it; a subcategory with ``nature=None``
+    inherits its parent's ``nature`` (1-hop, ADR-0012 rule 7).
+    """
+    cat_rows = list(rows) if rows is not None else load_user_categories(session, user_id=user_id)
+    return _resolve_effective_natures(cat_rows)
+
+
+def category_icons(
+    session: Session, *, user_id: UUID, rows: Sequence[Category] | None = None
+) -> dict[int, str]:
+    """Map every category id owned by ``user_id`` (archived included) to its display icon slug.
+
+    Explicit ``icon`` overrides the parent's; ``None`` inherits from parent; any root or
+    orphan without an icon falls back to :data:`DEFAULT_CATEGORY_ICON` (``"tag"``).
+    """
+    cat_rows = list(rows) if rows is not None else load_user_categories(session, user_id=user_id)
+    own: dict[int, str | None] = {r.id: r.icon for r in cat_rows}
+    out: dict[int, str] = {}
+    for r in cat_rows:
+        resolved = r.icon
+        if resolved is None and r.parent_id is not None:
+            resolved = own.get(r.parent_id)
+        out[r.id] = resolved or DEFAULT_CATEGORY_ICON
+    return out
+
+
+def excluded_spend_category_ids(
+    session: Session, *, user_id: UUID, rows: Sequence[Category] | None = None
+) -> set[int]:
+    """Return spend category ids (including children/archived) with nature ``excluded``."""
+    cat_rows = list(rows) if rows is not None else load_user_categories(session, user_id=user_id)
+    natures = _resolve_effective_natures(cat_rows, kind="spend")
+    return {cid for cid, nat in natures.items() if nat == "excluded"}
+
+
+def spend_category_ids_by_nature(
+    session: Session, *, user_id: UUID, rows: Sequence[Category] | None = None
+) -> dict[CategoryNatureStr, set[int]]:
+    """Partition spend category ids for ``user_id`` into ``fixed``, ``variable``, ``excluded``."""
+    cat_rows = list(rows) if rows is not None else load_user_categories(session, user_id=user_id)
+    natures = _resolve_effective_natures(cat_rows, kind="spend")
+    buckets: dict[CategoryNatureStr, set[int]] = {
+        "fixed": set(),
+        "variable": set(),
+        "excluded": set(),
+    }
+    for cid, nat in natures.items():
+        if nat is not None:
+            buckets[nat].add(cid)
+    return buckets
+
+
+def excluded_income_category_ids(
+    session: Session, *, user_id: UUID, rows: Sequence[Category] | None = None
+) -> set[int]:
+    """Return income category ids with effective nature ``excluded``."""
+    cat_rows = list(rows) if rows is not None else load_user_categories(session, user_id=user_id)
+    natures = _resolve_effective_natures(cat_rows, kind="income")
+    return {cid for cid, nat in natures.items() if nat == "excluded"}
+
+
+def investment_transfer_category_ids(
+    session: Session, *, user_id: UUID, rows: Sequence[Category] | None = None
+) -> set[int]:
+    """Return excluded category ids in ``Investments & Savings`` or its excluded children."""
+    cat_rows = list(rows) if rows is not None else load_user_categories(session, user_id=user_id)
+    own_name: dict[int, str] = {r.id: r.name for r in cat_rows}
+    natures = _resolve_effective_natures(cat_rows, kind="spend")
+    out: set[int] = set()
+    for r in cat_rows:
+        if r.kind != "spend" or natures.get(r.id) != "excluded":
+            continue
+        parent_name = own_name.get(r.parent_id) if r.parent_id is not None else None
+        if (
+            category_role(name=r.name, kind="spend", parent_name=parent_name)
+            == "investment_transfer"
+        ):
+            out.add(r.id)
+    return out

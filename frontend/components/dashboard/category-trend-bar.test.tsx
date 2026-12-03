@@ -41,6 +41,10 @@ function cat(id: number, name: string, parentId: number | null): CategoryRead {
     display_color: "#2a78d6",
     parent_id: parentId,
     role: null,
+    nature: parentId == null ? "variable" : null,
+    effective_nature: "variable",
+    icon: null,
+    display_icon: "tag",
   };
 }
 

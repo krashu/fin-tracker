@@ -16,6 +16,10 @@ function cat(overrides: Partial<CategoryRead> & Pick<CategoryRead, "id" | "name"
     display_color: overrides.color ?? "#2a78d6",
     parent_id: null,
     role: null,
+    nature: null,
+    effective_nature: "variable",
+    icon: null,
+    display_icon: "tag",
     ...overrides,
   };
 }

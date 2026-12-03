@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { server } from "@/tests/mocks/server";
 import { renderWithProviders, screen, waitFor } from "@/tests/helpers/test-utils";
 import { NetWorthCard } from "../net-worth-card";
-import { CashflowWaterfallCard } from "../cashflow-waterfall-card";
+import { buildWaterfallChartData, CashflowWaterfallCard } from "../cashflow-waterfall-card";
 
 describe("NetWorthCard & CashflowWaterfallCard (frontend/components/dashboard)", () => {
   const mockSummary = {
@@ -205,6 +205,106 @@ describe("NetWorthCard & CashflowWaterfallCard (frontend/components/dashboard)",
     expect(await screen.findByText("₹50,000.00")).toBeInTheDocument();
     expect(screen.getByText("−₹70,000.00")).toBeInTheDocument();
     expect(screen.getByText("−₹20,000.00")).toBeInTheDocument();
+  });
+
+  it("keeps excluded inflow and taxes steps separate from living expense consolidation", async () => {
+    const steps = [
+      { step_index: 1, label: "Gross Income", amount_paise: 12000000, cumulative_paise: 12000000, kind: "income" as const, display_color: "#10b981" },
+      { step_index: 2, label: "Capital Inflows & Redemptions", amount_paise: 2000000, cumulative_paise: 14000000, kind: "excluded_income" as const, display_color: "#0e9488" },
+      { step_index: 3, label: "Rent", amount_paise: -2000000, cumulative_paise: 12000000, kind: "expense" as const, display_color: "#ef4444" },
+      { step_index: 4, label: "Food", amount_paise: -1500000, cumulative_paise: 10500000, kind: "expense" as const, display_color: "#f97316" },
+      { step_index: 5, label: "Transport", amount_paise: -1000000, cumulative_paise: 9500000, kind: "expense" as const, display_color: "#eab308" },
+      { step_index: 6, label: "Shopping", amount_paise: -800000, cumulative_paise: 8700000, kind: "expense" as const, display_color: "#ec4899" },
+      { step_index: 7, label: "Health", amount_paise: -500000, cumulative_paise: 8200000, kind: "expense" as const, display_color: "#6366f1" },
+      { step_index: 8, label: "Entertainment", amount_paise: -200000, cumulative_paise: 8000000, kind: "expense" as const, display_color: "#8b5cf6" },
+      { step_index: 9, label: "Taxes & Excluded Outflows", amount_paise: -500000, cumulative_paise: 7500000, kind: "excluded_spend" as const, display_color: "#0e9488" },
+      { step_index: 10, label: "Net Liquid Surplus", amount_paise: 7500000, cumulative_paise: 7500000, kind: "surplus" as const, display_color: "#06b6d4" },
+    ];
+    const bars = buildWaterfallChartData(steps);
+    expect(bars.map((b) => b.label)).toEqual([
+      "Gross Income",
+      "Capital Inflows & Redemptions",
+      "Rent",
+      "Food",
+      "Transport",
+      "Shopping",
+      "Health",
+      "Other Living",
+      "Taxes & Excluded Outflows",
+      "Net Liquid Surplus",
+    ]);
+    const otherLiving = bars.find((b) => b.label === "Other Living");
+    expect(otherLiving?.signed_amount_paise).toBe(-200000);
+    const taxes = bars.find((b) => b.label === "Taxes & Excluded Outflows");
+    expect(taxes?.signed_amount_paise).toBe(-500000);
+
+    server.use(
+      http.get("*/api/v1/dashboards/available-years", () =>
+        HttpResponse.json({ years: [2026] }),
+      ),
+      http.get("*/api/v1/dashboards/cashflow-waterfall", () =>
+        HttpResponse.json({
+          year: 2026,
+          year_type: "calendar",
+          start_date: "2026-01-01",
+          end_date: "2026-12-31",
+          gross_income_paise: 12000000,
+          excluded_income_paise: 2000000,
+          total_living_expenses_paise: -6000000,
+          excluded_spend_paise: -500000,
+          expense_categories: [],
+          peer_net_paise: 0,
+          investment_transfers_paise: 0,
+          net_liquid_surplus_paise: 7500000,
+          steps,
+        }),
+      ),
+    );
+
+    renderWithProviders(<CashflowWaterfallCard />, { initialBalanceHidden: false });
+
+    expect(await screen.findByText("Capital Inflows:")).toBeInTheDocument();
+    expect(screen.getByText("+₹20,000.00")).toBeInTheDocument();
+    expect(screen.getByText("Taxes & Excluded:")).toBeInTheDocument();
+    expect(screen.getByText("−₹5,000.00")).toBeInTheDocument();
+  });
+
+  it("preserves backend Top-5 plus Other Living Expenses and deduplicates by step_index", () => {
+    const backendCappedSteps = [
+      { step_index: 1, label: "Gross Income", amount_paise: 12000000, cumulative_paise: 12000000, kind: "income" as const, display_color: "#10b981" },
+      { step_index: 2, label: "Rent", amount_paise: -2000000, cumulative_paise: 10000000, kind: "expense" as const, display_color: "#ef4444" },
+      { step_index: 3, label: "Food", amount_paise: -1500000, cumulative_paise: 8500000, kind: "expense" as const, display_color: "#f97316" },
+      { step_index: 4, label: "Transport", amount_paise: -1000000, cumulative_paise: 7500000, kind: "expense" as const, display_color: "#eab308" },
+      { step_index: 5, label: "Shopping", amount_paise: -800000, cumulative_paise: 6700000, kind: "expense" as const, display_color: "#ec4899" },
+      { step_index: 6, label: "Health", amount_paise: -300000, cumulative_paise: 6400000, kind: "expense" as const, display_color: "#6366f1" },
+      { step_index: 7, label: "Other Living Expenses", amount_paise: -500000, cumulative_paise: 5900000, kind: "expense" as const, display_color: "#64748b" },
+      { step_index: 8, label: "Net Liquid Surplus", amount_paise: 5900000, cumulative_paise: 5900000, kind: "surplus" as const, display_color: "#06b6d4" },
+    ];
+    const backendBars = buildWaterfallChartData(backendCappedSteps);
+    expect(backendBars.map((b) => b.label)).toEqual([
+      "Gross Income",
+      "Rent",
+      "Food",
+      "Transport",
+      "Shopping",
+      "Health",
+      "Other Living Expenses",
+      "Net Liquid Surplus",
+    ]);
+
+    const duplicateLabelSteps = [
+      { step_index: 1, label: "Gross Income", amount_paise: 10000000, cumulative_paise: 10000000, kind: "income" as const, display_color: "#10b981" },
+      { step_index: 2, label: "Travel", amount_paise: -2000000, cumulative_paise: 8000000, kind: "expense" as const, display_color: "#0e97c4" },
+      { step_index: 3, label: "Food", amount_paise: -1500000, cumulative_paise: 6500000, kind: "expense" as const, display_color: "#f97316" },
+      { step_index: 4, label: "Rent", amount_paise: -1200000, cumulative_paise: 5300000, kind: "expense" as const, display_color: "#ef4444" },
+      { step_index: 5, label: "Bills", amount_paise: -900000, cumulative_paise: 4400000, kind: "expense" as const, display_color: "#6c5cd6" },
+      { step_index: 6, label: "Shopping", amount_paise: -700000, cumulative_paise: 3700000, kind: "expense" as const, display_color: "#d55181" },
+      { step_index: 7, label: "Travel", amount_paise: -100000, cumulative_paise: 3600000, kind: "expense" as const, display_color: "#2a78d6" },
+      { step_index: 8, label: "Net Liquid Surplus", amount_paise: 3600000, cumulative_paise: 3600000, kind: "surplus" as const, display_color: "#06b6d4" },
+    ];
+    const dupBars = buildWaterfallChartData(duplicateLabelSteps);
+    expect(dupBars.filter((b) => b.kind === "expense")).toHaveLength(6);
+    expect(dupBars.find((b) => b.label === "Other Living")?.signed_amount_paise).toBe(-100000);
   });
 
   it("applies blur and disables interaction on ChartContainer when privacy mode is active", async () => {

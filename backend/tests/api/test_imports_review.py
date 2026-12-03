@@ -755,6 +755,7 @@ def test_commit_keeps_the_cashback_prefill_and_does_not_teach_it(
         user_id=axis_account.user_id,
         name=CASHBACK_CATEGORY_NAME,
         kind="spend",
+        nature="variable",
         is_seeded=True,
     )
     session.add(cashback_cat)

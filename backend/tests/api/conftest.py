@@ -154,7 +154,14 @@ def seeded_categories(session: Session, seeded_user: User) -> list[Category]:
         "Transfer",
     )
     cats = [
-        Category(color="#2a78d6", user_id=seeded_user.id, name=n, kind="spend", is_seeded=True)
+        Category(
+            color="#2a78d6",
+            user_id=seeded_user.id,
+            name=n,
+            kind="spend",
+            nature="variable",
+            is_seeded=True,
+        )
         for n in spend_names
     ]
     cats.append(

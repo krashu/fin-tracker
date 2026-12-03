@@ -82,6 +82,10 @@ export const mockCategories: CategoryRead[] = [
     display_color: "#ef4444",
     parent_id: null,
     role: null,
+    nature: "variable",
+    effective_nature: "variable",
+    icon: "utensils",
+    display_icon: "utensils",
   },
   {
     id: 2,
@@ -93,6 +97,10 @@ export const mockCategories: CategoryRead[] = [
     display_color: "#ef4444",
     parent_id: 1,
     role: null,
+    nature: null,
+    effective_nature: "variable",
+    icon: null,
+    display_icon: "utensils",
   },
   {
     id: 3,
@@ -104,6 +112,10 @@ export const mockCategories: CategoryRead[] = [
     display_color: "#22c55e",
     parent_id: null,
     role: null,
+    nature: null,
+    effective_nature: null,
+    icon: "briefcase",
+    display_icon: "briefcase",
   },
 ];
 
@@ -137,6 +149,10 @@ export const mockCategoryTree: CategoryTreeRead[] = [
     display_color: "#ef4444",
     parent_id: null,
     role: null,
+    nature: "variable",
+    effective_nature: "variable",
+    icon: "utensils",
+    display_icon: "utensils",
     subcategories: [
       {
         id: 2,
@@ -148,6 +164,10 @@ export const mockCategoryTree: CategoryTreeRead[] = [
         display_color: "#ef4444",
         parent_id: 1,
         role: null,
+        nature: null,
+        effective_nature: "variable",
+        icon: null,
+        display_icon: "utensils",
       },
     ],
   },
@@ -161,6 +181,10 @@ export const mockCategoryTree: CategoryTreeRead[] = [
     display_color: "#22c55e",
     parent_id: null,
     role: null,
+    nature: null,
+    effective_nature: null,
+    icon: "briefcase",
+    display_icon: "briefcase",
     subcategories: [],
   },
 ];
@@ -367,16 +391,22 @@ export const handlers = [
     const parent =
       body.parent_id != null ? mockCategories.find((c) => c.id === body.parent_id) : undefined;
     const color = body.color ?? (body.parent_id == null ? mockCategoryPalette.colors[0] : null);
+    const kind = body.kind ?? "spend";
+    const nature = body.nature ?? (kind === "spend" && body.parent_id == null ? "variable" : null);
     const created: CategoryRead = {
       id: 99,
       name: body.name ?? "New Category",
-      kind: body.kind ?? "spend",
+      kind,
       is_seeded: false,
       archived_at: null,
       color,
       display_color: color ?? parent?.display_color ?? mockCategoryPalette.colors[0],
       parent_id: body.parent_id ?? null,
       role: null,
+      nature,
+      effective_nature: nature ?? parent?.effective_nature ?? (kind === "spend" ? "variable" : null),
+      icon: body.icon ?? null,
+      display_icon: body.icon ?? parent?.display_icon ?? "tag",
     };
     return HttpResponse.json(created, { status: 201 });
   }),

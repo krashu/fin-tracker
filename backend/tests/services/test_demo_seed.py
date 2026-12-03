@@ -792,11 +792,11 @@ def test_seed_links_sip_spend_seam_and_leaves_latest_utinifty_unlinked(
     session: Session, seeded_user: User
 ) -> None:
     """Spend Seam (Milestone 1 Step 3): MF SIPs link to bank spend debits under
-    system:investment_transfer, with the latest UTINIFTY SIP left unlinked to demo
+    Investments & Savings, with the latest UTINIFTY SIP left unlinked to demo
     the link candidate modal in the UI."""
     seed_demo_data(session, user_id=seeded_user.id)
 
-    # 1. Bank spends exist under system:investment_transfer
+    # 1. Bank spends exist under Investments & Savings
     sip_debits = session.scalars(
         select(Transaction)
         .join(Category, Category.id == Transaction.category_id)

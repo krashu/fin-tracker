@@ -23,6 +23,8 @@ from app.schemas.backup import BackupImportSummary
 from app.schemas.benchmark import BenchmarkRead, BenchmarkRefreshSummary
 from app.schemas.categories import (
     CategoryCreate,
+    CategoryMergeRead,
+    CategoryMergeRequest,
     CategoryPaletteRead,
     CategoryRead,
     CategoryTreeRead,
@@ -189,6 +191,8 @@ __all__ = [
     "CashflowByPeriodBucket",
     "CashflowByPeriodResponse",
     "CategoryCreate",
+    "CategoryMergeRead",
+    "CategoryMergeRequest",
     "CategoryPaletteRead",
     "CategoryRead",
     "CategoryRuleCreate",

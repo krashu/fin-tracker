@@ -34,6 +34,7 @@ from sqlalchemy import select
 
 from app.api.deps import CurrentUserId, SessionDep
 from app.models import (
+    Category,
     Instrument,
     InvestmentAccount,
     InvestmentTransaction,
@@ -49,6 +50,7 @@ from app.schemas import (
     ReinvestmentRead,
 )
 from app.services.category_service import (
+    category_roles,
     get_or_create_fallback_category,
     get_or_create_investment_transfer_category,
 )
@@ -166,7 +168,7 @@ def _link_spend_transaction(
     spend_id: int,
     inv_txn_type: str,
 ) -> int:
-    """Validate spend transaction and map it to system:investment_transfer category."""
+    """Validate spend transaction and map it to the Investments & Savings category."""
     spend_txn = session.scalar(
         select(Transaction).where(
             Transaction.id == spend_id,
@@ -220,9 +222,18 @@ def _unlink_spend_transaction(
                 Transaction.user_id == user_id,
             )
         )
-        if spend_txn is not None:
-            inv_cat = get_or_create_investment_transfer_category(session, user_id=user_id)
-            if spend_txn.category_id == inv_cat.id:
+        if spend_txn is not None and spend_txn.category_id is not None:
+            spend_cat = session.scalar(
+                select(Category).where(
+                    Category.id == spend_txn.category_id,
+                    Category.user_id == user_id,
+                )
+            )
+            if (
+                spend_cat is not None
+                and category_roles(session, categories=[spend_cat], user_id=user_id)[spend_cat.id]
+                == "investment_transfer"
+            ):
                 fallback_cat = get_or_create_fallback_category(
                     session, user_id=user_id, kind="spend"
                 )

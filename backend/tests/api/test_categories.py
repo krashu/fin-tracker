@@ -84,8 +84,20 @@ def test_list_omits_foreign_user(
     other = User(id=uuid4())
     session.add(other)
     session.flush()
-    session.add(Category(color="#2a78d6", user_id=other.id, name="NotMine", is_seeded=False))
-    session.add(Category(color="#2a78d6", user_id=seeded_user.id, name="Mine", is_seeded=False))
+    session.add(
+        Category(
+            color="#2a78d6", user_id=other.id, name="NotMine", nature="variable", is_seeded=False
+        )
+    )
+    session.add(
+        Category(
+            color="#2a78d6",
+            user_id=seeded_user.id,
+            name="Mine",
+            nature="variable",
+            is_seeded=False,
+        )
+    )
     session.commit()
 
     resp = client.get("/api/v1/categories")
@@ -99,7 +111,15 @@ def test_list_response_shape(
     seeded_user: User,
     session: Session,
 ) -> None:
-    session.add(Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False))
+    session.add(
+        Category(
+            color="#2a78d6",
+            user_id=seeded_user.id,
+            name="Coffee",
+            nature="variable",
+            is_seeded=False,
+        )
+    )
     session.commit()
 
     resp = client.get("/api/v1/categories")
@@ -116,6 +136,16 @@ def test_list_response_shape(
         "display_color",
         "parent_id",
         "role",
+        "nature",
+        "effective_nature",
+        "icon",
+        "display_icon",
+        "txn_count",
+        "direct_txn_count",
+        "trailing_12m_avg_paise",
+        "trailing_3m_avg_paise",
+        "rule_count",
+        "direct_rule_count",
     }
     assert "user_id" not in rows[0]
     assert rows[0]["color"] == "#2a78d6"
@@ -136,25 +166,38 @@ def test_list_marks_the_fallback_and_cashback_roles(
     state; an income-kind "Cashback" is neither.
     """
     uid = seeded_user.id
+    inv = Category(
+        color="#008300",
+        user_id=uid,
+        name="Investments & Savings",
+        kind="spend",
+        nature="excluded",
+        icon="trending-up",
+        is_seeded=True,
+    )
+    cashback = Category(
+        color="#2a78d6", user_id=uid, name="Cashback", kind="spend", nature="variable"
+    )
     session.add_all(
         [
-            Category(color="#2a78d6", user_id=uid, name="Other", kind="spend", is_seeded=True),
-            Category(color="#2a78d6", user_id=uid, name="Other", kind="income", is_seeded=True),
-            Category(color="#2a78d6", user_id=uid, name="Food", kind="spend"),
-            Category(color="#2a78d6", user_id=uid, name="Cashback", kind="income"),
             Category(
-                color="#64748b",
+                color="#2a78d6",
                 user_id=uid,
-                name="system:investment_transfer",
+                name="Other",
                 kind="spend",
+                nature="variable",
                 is_seeded=True,
             ),
+            Category(color="#2a78d6", user_id=uid, name="Other", kind="income", is_seeded=True),
+            Category(color="#2a78d6", user_id=uid, name="Food", kind="spend", nature="variable"),
+            Category(color="#2a78d6", user_id=uid, name="Cashback", kind="income"),
+            inv,
+            cashback,
         ]
     )
-    cashback = Category(color="#2a78d6", user_id=uid, name="Cashback", kind="spend")
-    session.add(cashback)
     session.flush()
     session.add(Category(user_id=uid, name="Card rewards", kind="spend", parent_id=cashback.id))
+    session.add(Category(user_id=uid, name="Mutual Funds & SIPs", kind="spend", parent_id=inv.id))
     session.commit()
 
     def roles(rows: list[dict[str, object]]) -> dict[tuple[str, str], object]:
@@ -167,14 +210,15 @@ def test_list_marks_the_fallback_and_cashback_roles(
         ("Cashback", "income"): None,
         ("Cashback", "spend"): "cashback",
         ("Card rewards", "spend"): "cashback",
-        ("system:investment_transfer", "spend"): "investment_transfer",
+        ("Investments & Savings", "spend"): "investment_transfer",
+        ("Mutual Funds & SIPs", "spend"): "investment_transfer",
     }
     flat = client.get("/api/v1/categories?tree=false").json()
     assert roles(flat) == expected
 
     tree = client.get("/api/v1/categories?tree=true").json()
     nested = [sub for root in tree for sub in root["subcategories"]]
-    assert [sub["name"] for sub in nested] == ["Card rewards"]
+    assert {sub["name"] for sub in nested} == {"Card rewards", "Mutual Funds & SIPs"}
     assert roles(tree + nested) == expected
 
     # Archiving only the parent (a restore can leave this state) leaves the child
@@ -193,10 +237,23 @@ def test_create_and_patch_return_the_role(
 ) -> None:
     session.add(
         Category(
-            color="#2a78d6", user_id=seeded_user.id, name="Other", kind="spend", is_seeded=True
+            color="#2a78d6",
+            user_id=seeded_user.id,
+            name="Other",
+            kind="spend",
+            nature="variable",
+            is_seeded=True,
         )
     )
-    session.add(Category(color="#2a78d6", user_id=seeded_user.id, name="Cashback", kind="spend"))
+    session.add(
+        Category(
+            color="#2a78d6",
+            user_id=seeded_user.id,
+            name="Cashback",
+            kind="spend",
+            nature="variable",
+        )
+    )
     session.commit()
     rows = {r["name"]: r for r in client.get("/api/v1/categories").json()}
 
@@ -423,7 +480,9 @@ def test_patch_rename_happy(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -451,7 +510,12 @@ def test_patch_kind_rejected_422(
 ) -> None:
     """kind is immutable — CategoryUpdate forbids it (extra="forbid")."""
     cat = Category(
-        color="#2a78d6", user_id=seeded_user.id, name="Coffee", kind="spend", is_seeded=False
+        color="#2a78d6",
+        user_id=seeded_user.id,
+        name="Coffee",
+        kind="spend",
+        nature="variable",
+        is_seeded=False,
     )
     session.add(cat)
     session.commit()
@@ -466,8 +530,12 @@ def test_patch_rename_collision_409(
     seeded_user: User,
     session: Session,
 ) -> None:
-    a = Category(color="#2a78d6", user_id=seeded_user.id, name="A", is_seeded=False)
-    b = Category(color="#2a78d6", user_id=seeded_user.id, name="B", is_seeded=False)
+    a = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="A", nature="variable", is_seeded=False
+    )
+    b = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="B", nature="variable", is_seeded=False
+    )
     session.add_all([a, b])
     session.commit()
     session.refresh(b)
@@ -482,7 +550,9 @@ def test_patch_rename_to_same_name_noop(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -497,7 +567,9 @@ def test_patch_empty_body_noop(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -525,7 +597,9 @@ def test_patch_foreign_user_404(
     other = User(id=uuid4())
     session.add(other)
     session.flush()
-    foreign = Category(color="#2a78d6", user_id=other.id, name="Foreign", is_seeded=False)
+    foreign = Category(
+        color="#2a78d6", user_id=other.id, name="Foreign", nature="variable", is_seeded=False
+    )
     session.add(foreign)
     session.commit()
     session.refresh(foreign)
@@ -549,6 +623,7 @@ def test_patch_archived_404(
         color="#2a78d6",
         user_id=seeded_user.id,
         name="Coffee",
+        nature="variable",
         is_seeded=False,
         archived_at=datetime.now(UTC),
     )
@@ -566,7 +641,9 @@ def test_patch_blank_name_422(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -586,7 +663,9 @@ def test_patch_null_name_422(
     Pydantic would accept ``{"name": null}`` and the route would setattr
     ``name=None`` on the NOT NULL column → 500.
     """
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -601,7 +680,9 @@ def test_patch_set_color(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -617,7 +698,9 @@ def test_patch_color_null_on_a_subcategory_reverts_to_inheriting(
     session: Session,
 ) -> None:
     """On a subcategory an explicit null clears the picked color (inherit the parent's)."""
-    parent = Category(user_id=seeded_user.id, name="Food", color="#2a78d6", is_seeded=False)
+    parent = Category(
+        user_id=seeded_user.id, name="Food", color="#2a78d6", nature="variable", is_seeded=False
+    )
     session.add(parent)
     session.flush()
     cat = Category(
@@ -643,10 +726,17 @@ def test_create_root_without_color_gets_the_least_used_slot_of_its_kind(
 ) -> None:
     uid = seeded_user.id
     roots = [
-        Category(user_id=uid, name="R0", kind="spend", color=P[0]),
-        Category(user_id=uid, name="R1", kind="spend", color=P[1]),
-        Category(user_id=uid, name="R3", kind="spend", color=P[3]),
-        Category(user_id=uid, name="Old", kind="spend", color=P[2], archived_at=datetime.now(UTC)),
+        Category(user_id=uid, name="R0", kind="spend", color=P[0], nature="variable"),
+        Category(user_id=uid, name="R1", kind="spend", color=P[1], nature="variable"),
+        Category(user_id=uid, name="R3", kind="spend", color=P[3], nature="variable"),
+        Category(
+            user_id=uid,
+            name="Old",
+            kind="spend",
+            color=P[2],
+            nature="variable",
+            archived_at=datetime.now(UTC),
+        ),
         Category(user_id=uid, name="Inc", kind="income", color=P[2]),
     ]
     session.add_all(roots)
@@ -669,7 +759,9 @@ def test_root_color_cannot_be_null_422(
     status_code, _ = _post(client, {"name": "Coffee", "color": None})
     assert status_code == 422
 
-    cat = Category(user_id=seeded_user.id, name="Tea", color="#2a78d6", is_seeded=False)
+    cat = Category(
+        user_id=seeded_user.id, name="Tea", color="#2a78d6", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     status_code, _ = _patch(client, cat.id, {"color": None})
@@ -679,7 +771,7 @@ def test_root_color_cannot_be_null_422(
 
 
 def _parent_and_inheriting_child(session: Session, user_id: UUID) -> Category:
-    parent = Category(user_id=user_id, name="Food", color=P[0], is_seeded=False)
+    parent = Category(user_id=user_id, name="Food", color=P[0], nature="variable", is_seeded=False)
     session.add(parent)
     session.flush()
     child = Category(user_id=user_id, name="Coffee", parent_id=parent.id, is_seeded=False)
@@ -717,7 +809,9 @@ def test_patch_invalid_color_422(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -731,7 +825,9 @@ def test_patch_rejects_extra_fields(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -751,7 +847,9 @@ def test_delete_happy_sets_archived_at(
     session: Session,
     session_factory: sessionmaker[Session],
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -781,7 +879,9 @@ def test_delete_foreign_user_404(
     other = User(id=uuid4())
     session.add(other)
     session.flush()
-    foreign = Category(color="#2a78d6", user_id=other.id, name="Foreign", is_seeded=False)
+    foreign = Category(
+        color="#2a78d6", user_id=other.id, name="Foreign", nature="variable", is_seeded=False
+    )
     session.add(foreign)
     session.commit()
     session.refresh(foreign)
@@ -800,7 +900,9 @@ def test_delete_already_archived_404(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -824,8 +926,12 @@ def test_delete_keeps_merchant_tag_map_rows_but_hides_them(
     from app.services.merchant_alias import EMPTY_RESOLVER
     from app.services.tag_service import prefetch_tag_map
 
-    target = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
-    other = Category(color="#2a78d6", user_id=seeded_user.id, name="Books", is_seeded=False)
+    target = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
+    other = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Books", nature="variable", is_seeded=False
+    )
     session.add_all([target, other])
     session.commit()
     session.refresh(target)
@@ -882,7 +988,9 @@ def test_delete_keeps_transactions_link(
     session_factory: sessionmaker[Session],
 ) -> None:
     """Soft-deleting a category leaves transactions pointing at it (archived row stays in table)."""
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -959,37 +1067,57 @@ def test_system_category_cannot_be_archived_parented_or_renamed(
     seeded_user: User,
     session: Session,
 ) -> None:
-    """Spend Seam: system:investment_transfer cannot be archived, renamed, parented,
-    or manually created."""
+    """Legacy system:* names stay protected, while Investments & Savings is user-facing."""
     provision_default_categories(session, seeded_user.id)
+    sys_legacy = Category(
+        user_id=seeded_user.id,
+        name="system:legacy",
+        kind="spend",
+        is_seeded=True,
+        color="#64748b",
+        nature="excluded",
+        parent_id=None,
+    )
+    session.add(sys_legacy)
     session.commit()
 
     cats = client.get("/api/v1/categories", params={"kind": "spend"}).json()
-    sys_cat = next(c for c in cats if c["name"] == "system:investment_transfer")
+    sys_cat = next(c for c in cats if c["name"] == "system:legacy")
+    inv_cat = next(c for c in cats if c["name"] == "Investments & Savings")
     root = next(c for c in cats if c["name"] == "Food & Dining")
 
-    # 1. DELETE -> 422
+    # 1. Legacy system:* prefix protection holds
     del_res = client.delete(f"/api/v1/categories/{sys_cat['id']}")
     assert del_res.status_code == 422
     assert del_res.json()["detail"] == "system categories cannot be archived"
 
-    # 2. PATCH parent_id -> 422
     p_status, p_body = _patch(client, sys_cat["id"], {"parent_id": root["id"]})
     assert p_status == 422
     assert p_body["detail"] == "system categories cannot have a parent"
 
-    # 3. PATCH name -> 422
     r_status, r_body = _patch(client, sys_cat["id"], {"name": "Investment Transfers"})
     assert r_status == 422
     assert r_body["detail"] == "system categories cannot be renamed"
 
-    # 4. POST with system: name -> 422
     create_res = client.post(
         "/api/v1/categories",
         json={"name": "system:custom", "kind": "spend"},
     )
     assert create_res.status_code == 422
     assert create_res.json()["detail"] == "system category names are reserved"
+
+    # 2. Investments & Savings is user-facing (role=investment_transfer, nature=excluded,
+    #    can hold custom inheriting subcategories)
+    assert inv_cat["role"] == "investment_transfer"
+    assert inv_cat["effective_nature"] == "excluded"
+    sub_status, sub_body = _post(
+        client,
+        {"name": "Sovereign Gold Bonds", "kind": "spend", "parent_id": inv_cat["id"]},
+    )
+    assert sub_status == 201
+    assert sub_body["role"] == "investment_transfer"
+    assert sub_body["nature"] is None
+    assert sub_body["effective_nature"] == "excluded"
 
 
 def test_archived_category_surfaces_its_stored_name_on_transactions(
@@ -1011,7 +1139,9 @@ def test_archived_category_surfaces_its_stored_name_on_transactions(
     — the aggregate endpoint already held this contract; the transactions list
     did not.
     """
-    parent = Category(color="#2a78d6", user_id=seeded_user.id, name="Bills", is_seeded=False)
+    parent = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Bills", nature="variable", is_seeded=False
+    )
     session.add(parent)
     session.commit()
     session.refresh(parent)
@@ -1064,7 +1194,9 @@ def test_patch_labels_on_txn_with_archived_category_still_works(
     change that would silently break unrelated edits on historically-tagged
     transactions.
     """
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -1098,7 +1230,9 @@ def test_delete_then_recreate_same_name(
     seeded_user: User,
     session: Session,
 ) -> None:
-    cat = Category(color="#2a78d6", user_id=seeded_user.id, name="Coffee", is_seeded=False)
+    cat = Category(
+        color="#2a78d6", user_id=seeded_user.id, name="Coffee", nature="variable", is_seeded=False
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -1153,7 +1287,9 @@ def test_create_subcategory_foreign_user_parent_422(
     other = User(id=uuid4())
     session.add(other)
     session.flush()
-    other_cat = Category(color="#2a78d6", user_id=other.id, name="OtherParent", kind="spend")
+    other_cat = Category(
+        color="#2a78d6", user_id=other.id, name="OtherParent", kind="spend", nature="variable"
+    )
     session.add(other_cat)
     session.commit()
 
@@ -1365,7 +1501,12 @@ def test_subcategories_relationship_has_no_delete_orphan_cascade(
     which is exactly why this must be pinned at the relationship level).
     """
     parent = Category(
-        color="#2a78d6", user_id=seeded_user.id, name="ParentCat", kind="spend", is_seeded=False
+        color="#2a78d6",
+        user_id=seeded_user.id,
+        name="ParentCat",
+        kind="spend",
+        nature="variable",
+        is_seeded=False,
     )
     session.add(parent)
     session.commit()
@@ -1376,6 +1517,7 @@ def test_subcategories_relationship_has_no_delete_orphan_cascade(
         name="ChildCat",
         kind="spend",
         color="#d55181",  # the test promotes it to a root, which must carry a colour
+        nature="variable",  # spend roots require a nature (ck_categories_spend_root_nature)
         parent_id=parent.id,
         is_seeded=False,
     )
@@ -1487,7 +1629,9 @@ def test_patch_parent_to_another_users_category_422(
     other = User(id=uuid4())
     session.add(other)
     session.flush()
-    other_cat = Category(color="#2a78d6", user_id=other.id, name="OtherParent", kind="spend")
+    other_cat = Category(
+        color="#2a78d6", user_id=other.id, name="OtherParent", kind="spend", nature="variable"
+    )
     session.add(other_cat)
     session.commit()
     _, mine = _post(client, {"name": "MyChild", "kind": "spend"})
@@ -1787,13 +1931,13 @@ def test_list_carries_the_server_resolved_display_color(
     session: Session,
 ) -> None:
     uid = seeded_user.id
-    x = Category(user_id=uid, name="X", color=P[0])
+    x = Category(user_id=uid, name="X", color=P[0], nature="variable")
     session.add(x)
     session.flush()
     y = Category(user_id=uid, name="Y", parent_id=x.id)
     session.add(y)
     session.flush()
-    z = Category(user_id=uid, name="Z", color=P[5])
+    z = Category(user_id=uid, name="Z", color=P[5], nature="variable")
     session.add(z)
     session.flush()
     # Reparent: Y's id is now lower than its parent's.
@@ -1823,3 +1967,767 @@ def test_palette_endpoint_lists_the_palette_in_order(
     resp = client.get("/api/v1/categories/palette")
     assert resp.status_code == 200
     assert resp.json() == {"colors": list(CATEGORY_PALETTE)}
+
+
+# ---------------------------------------------------------------------------
+# Category nature, icon inheritance, promotion, stats & merge (PRD §F5)
+# ---------------------------------------------------------------------------
+
+
+def test_create_and_patch_nature_and_icon_validation_and_inheritance(
+    client: TestClient,
+    seeded_user: User,
+) -> None:
+    # 1. Spend root omitting nature defaults to "variable"; explicit null is 422
+    st, fixed_root = _post(
+        client,
+        {"name": "Housing", "kind": "spend", "nature": "fixed", "icon": "home"},
+    )
+    assert st == 201
+    assert (fixed_root["nature"], fixed_root["effective_nature"]) == ("fixed", "fixed")
+    assert (fixed_root["icon"], fixed_root["display_icon"]) == ("home", "home")
+
+    st, default_root = _post(client, {"name": "Hobbies", "kind": "spend"})
+    assert st == 201
+    assert (default_root["nature"], default_root["effective_nature"]) == ("variable", "variable")
+    assert (default_root["icon"], default_root["display_icon"]) == (None, "tag")
+
+    st, _ = _post(client, {"name": "NullNature", "kind": "spend", "nature": None})
+    assert st == 422
+
+    # 2. Invalid/blank icon rejected 422
+    assert _post(client, {"name": "BadIcon", "icon": "nonexistent-slug"})[0] == 422
+    assert _post(client, {"name": "BlankIcon", "icon": "   "})[0] == 422
+
+    # 3. Subcategory inherits 1-hop when null, and overrides cleanly when specified
+    st, child = _post(
+        client,
+        {"name": "Rent", "kind": "spend", "parent_id": fixed_root["id"]},
+    )
+    assert st == 201
+    assert child["nature"] is None
+    assert child["effective_nature"] == "fixed"
+    assert child["icon"] is None
+    assert child["display_icon"] == "home"
+
+    st, overridden = _patch(client, child["id"], {"nature": "variable", "icon": "receipt"})
+    assert st == 200
+    assert (overridden["nature"], overridden["effective_nature"]) == ("variable", "variable")
+    assert (overridden["icon"], overridden["display_icon"]) == ("receipt", "receipt")
+
+    # Reverting child icon/nature to null restores 1-hop inheritance
+    st, reverted = _patch(client, child["id"], {"nature": None, "icon": None})
+    assert st == 200
+    assert (reverted["nature"], reverted["effective_nature"]) == (None, "fixed")
+    assert (reverted["icon"], reverted["display_icon"]) == (None, "home")
+
+    # 4. Income categories reject "fixed"/"variable" (422), allow None and "excluded"
+    assert _post(client, {"name": "BadInc", "kind": "income", "nature": "fixed"})[0] == 422
+    assert _post(client, {"name": "BadInc2", "kind": "income", "nature": "variable"})[0] == 422
+    st, inc_earned = _post(client, {"name": "Royalties", "kind": "income"})
+    assert st == 201
+    assert (inc_earned["nature"], inc_earned["effective_nature"]) == (None, None)
+    st, inc_excl = _post(
+        client,
+        {"name": "Redemption", "kind": "income", "nature": "excluded", "icon": "banknote"},
+    )
+    assert st == 201
+    assert (inc_excl["nature"], inc_excl["effective_nature"]) == ("excluded", "excluded")
+    assert _patch(client, inc_earned["id"], {"nature": "variable"})[0] == 422
+
+
+def test_promote_subcategory_materializes_nature_and_icon(
+    client: TestClient,
+    seeded_user: User,
+) -> None:
+    st, parent = _post(
+        client,
+        {
+            "name": "Insurance",
+            "kind": "spend",
+            "color": "#c23b6b",
+            "nature": "fixed",
+            "icon": "shield",
+        },
+    )
+    assert st == 201
+    st, child = _post(
+        client,
+        {"name": "Term Life", "kind": "spend", "parent_id": parent["id"]},
+    )
+    assert st == 201
+    assert child["nature"] is None and child["icon"] is None
+
+    # Promoting with explicit nature=None fails 422; omitting materializes parent's values
+    assert _patch(client, child["id"], {"parent_id": None, "nature": None})[0] == 422
+
+    st, promoted = _patch(client, child["id"], {"parent_id": None})
+    assert st == 200
+    assert promoted["parent_id"] is None
+    assert promoted["nature"] == "fixed"
+    assert promoted["effective_nature"] == "fixed"
+    assert promoted["icon"] == "shield"
+    assert promoted["display_icon"] == "shield"
+    assert promoted["color"] is not None
+
+
+def test_fallback_and_cashback_nature_guards_422(
+    client: TestClient,
+    seeded_user: User,
+    session: Session,
+) -> None:
+    provision_default_categories(session, seeded_user.id)
+    session.commit()
+
+    spend_cats = {
+        c["name"]: c for c in client.get("/api/v1/categories", params={"kind": "spend"}).json()
+    }
+    inc_cats = {
+        c["name"]: c for c in client.get("/api/v1/categories", params={"kind": "income"}).json()
+    }
+
+    assert _patch(client, spend_cats["Other"]["id"], {"nature": "excluded"})[0] == 422
+    assert _patch(client, spend_cats["Other"]["id"], {"nature": "fixed"})[0] == 422
+    assert _patch(client, inc_cats["Other"]["id"], {"nature": "excluded"})[0] == 422
+    assert _patch(client, spend_cats["Cashback"]["id"], {"nature": "excluded"})[0] == 422
+
+    st, cb_child = _post(
+        client,
+        {"name": "Card Cashback", "kind": "spend", "parent_id": spend_cats["Cashback"]["id"]},
+    )
+    assert st == 201
+    assert _patch(client, cb_child["id"], {"nature": "excluded"})[0] == 422
+
+
+def test_list_categories_include_stats_rollup(
+    client: TestClient,
+    seeded_user: User,
+    axis_account,  # noqa: ANN001
+    session: Session,
+) -> None:
+    uid = seeded_user.id
+    parent = Category(
+        user_id=uid,
+        name="Housing",
+        kind="spend",
+        color=P[0],
+        nature="fixed",
+        icon="home",
+    )
+    session.add(parent)
+    session.flush()
+    active_child = Category(user_id=uid, name="Rent", kind="spend", parent_id=parent.id)
+    archived_child = Category(
+        user_id=uid,
+        name="Old Maintenance",
+        kind="spend",
+        parent_id=parent.id,
+        archived_at=datetime.now(UTC),
+    )
+    session.add_all([active_child, archived_child])
+    session.flush()
+
+    now = datetime.now(UTC)
+    today = now.date()
+    session.add_all(
+        [
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-120_000,
+                transaction_type="spend",
+                merchant_raw="RENT",
+                merchant_normalized="rent",
+                category_id=active_child.id,
+                fingerprint="st1" + "0" * 61,
+                source="manual",
+                confirmed_at=now,
+            ),
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-60_000,
+                transaction_type="spend",
+                merchant_raw="MAINT",
+                merchant_normalized="maint",
+                category_id=archived_child.id,
+                fingerprint="st2" + "0" * 61,
+                source="manual",
+                confirmed_at=now,
+            ),
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-60_000,
+                transaction_type="spend",
+                merchant_raw="HOA",
+                merchant_normalized="hoa",
+                category_id=parent.id,
+                fingerprint="st3" + "0" * 61,
+                source="manual",
+                confirmed_at=now,
+            ),
+            # Pending row must not count
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-999_000,
+                transaction_type="spend",
+                merchant_raw="PENDING",
+                merchant_normalized="pending",
+                category_id=parent.id,
+                fingerprint="st4" + "0" * 61,
+                source="import",
+                confirmed_at=None,
+            ),
+            # Confirmed transfer carrying a spend category must not inflate counts or averages
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-500_000,
+                transaction_type="transfer",
+                merchant_raw="XFER",
+                merchant_normalized="xfer",
+                category_id=parent.id,
+                fingerprint="st5" + "0" * 61,
+                source="manual",
+                confirmed_at=now,
+            ),
+        ]
+    )
+    session.add_all(
+        [
+            MerchantTagMap(
+                user_id=uid, merchant_normalized="nobroker", category_id=active_child.id
+            ),
+            MerchantTagMap(user_id=uid, merchant_normalized="hoa", category_id=parent.id),
+        ]
+    )
+    session.commit()
+
+    plain = {r["name"]: r for r in client.get("/api/v1/categories").json()}
+    assert plain["Housing"]["txn_count"] is None
+
+    with_stats = {r["name"]: r for r in client.get("/api/v1/categories?include_stats=true").json()}
+    assert with_stats["Housing"]["direct_txn_count"] == 1
+    assert with_stats["Housing"]["txn_count"] == 3  # includes active + archived children
+    assert with_stats["Housing"]["trailing_12m_avg_paise"] == 20_000  # 240_000 / 12
+    assert with_stats["Housing"]["trailing_3m_avg_paise"] == 80_000  # 240_000 / 3
+    assert with_stats["Housing"]["direct_rule_count"] == 1
+    assert with_stats["Housing"]["rule_count"] == 2
+    assert with_stats["Rent"]["txn_count"] == 1
+    assert with_stats["Rent"]["trailing_12m_avg_paise"] == 10_000
+
+    tree_stats = {
+        r["name"]: r for r in client.get("/api/v1/categories?tree=true&include_stats=true").json()
+    }
+    assert tree_stats["Housing"]["txn_count"] == 3
+    assert tree_stats["Housing"]["rule_count"] == 2
+    assert [s["name"] for s in tree_stats["Housing"]["subcategories"]] == ["Rent"]
+    assert tree_stats["Housing"]["subcategories"][0]["txn_count"] == 1
+    assert tree_stats["Housing"]["subcategories"][0]["rule_count"] == 1
+
+
+def test_merge_category_transactions_prelink_rules_and_children(
+    client: TestClient,
+    seeded_user: User,
+    axis_account,  # noqa: ANN001
+    session: Session,
+) -> None:
+    uid = seeded_user.id
+    src = Category(user_id=uid, name="Old Dining", kind="spend", color=P[0], nature="variable")
+    tgt_root = Category(
+        user_id=uid, name="Food & Dining", kind="spend", color=P[1], nature="variable"
+    )
+    session.add_all([src, tgt_root])
+    session.flush()
+    src_child = Category(user_id=uid, name="Cafes", kind="spend", parent_id=src.id)
+    tgt_sub = Category(user_id=uid, name="Dining Out", kind="spend", parent_id=tgt_root.id)
+    session.add_all([src_child, tgt_sub])
+    session.flush()
+
+    now = datetime.now(UTC)
+    today = now.date()
+    pair_txn = Transaction(
+        user_id=uid,
+        account_id=axis_account.id,
+        date=today,
+        amount_paise=1000,
+        transaction_type="transfer",
+        merchant_raw="PAIR",
+        merchant_normalized="pair",
+        category_id=None,
+        fingerprint="mg4" + "0" * 61,
+        source="manual",
+        confirmed_at=now,
+    )
+    session.add(pair_txn)
+    session.flush()
+    # Confirmed + pending txns + pre_link_category_id on src and src_child
+    session.add_all(
+        [
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-500,
+                transaction_type="spend",
+                merchant_raw="SWIGGY",
+                merchant_normalized="swiggy",
+                category_id=src.id,
+                fingerprint="mg1" + "0" * 61,
+                source="manual",
+                confirmed_at=now,
+            ),
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-300,
+                transaction_type="spend",
+                merchant_raw="CAFE",
+                merchant_normalized="cafe",
+                category_id=src_child.id,
+                fingerprint="mg2" + "0" * 61,
+                source="import",
+                confirmed_at=None,
+            ),
+            Transaction(
+                user_id=uid,
+                account_id=axis_account.id,
+                date=today,
+                amount_paise=-1000,
+                transaction_type="transfer",
+                merchant_raw="PRELINK",
+                merchant_normalized="prelink",
+                category_id=None,
+                pre_link_category_id=src.id,
+                pre_link_type="spend",
+                transfer_pair_id=pair_txn.id,
+                fingerprint="mg3" + "0" * 61,
+                source="manual",
+                confirmed_at=now,
+            ),
+        ]
+    )
+    older_ts = datetime(2026, 1, 1)
+    newer_ts = datetime(2026, 5, 1)
+    session.add_all(
+        [
+            MerchantTagMap(
+                user_id=uid,
+                merchant_normalized="swiggy",
+                category_id=src.id,
+                hit_count=3,
+                last_used=older_ts,
+                pinned=False,
+            ),
+            MerchantTagMap(
+                user_id=uid,
+                merchant_normalized="swiggy",
+                category_id=tgt_sub.id,
+                hit_count=2,
+                last_used=newer_ts,
+                pinned=True,
+            ),
+            MerchantTagMap(
+                user_id=uid,
+                merchant_normalized="third wave",
+                category_id=src_child.id,
+                hit_count=4,
+                last_used=newer_ts,
+                pinned=True,
+            ),
+        ]
+    )
+    session.commit()
+
+    # Refuses merging parent with active children into a subcategory when merge_children=False
+    bad = client.post(
+        f"/api/v1/categories/{src.id}/merge",
+        json={"target_category_id": tgt_sub.id, "merge_children": False},
+    )
+    assert bad.status_code == 422
+
+    # Merging with merge_children=True folds everything into tgt_sub cleanly
+    ok = client.post(
+        f"/api/v1/categories/{src.id}/merge",
+        json={"target_category_id": tgt_sub.id, "merge_children": True},
+    )
+    assert ok.status_code == 200, ok.text
+    res = ok.json()
+    assert set(res["archived_category_ids"]) == {src.id, src_child.id}
+    assert res["reparented_child_ids"] == []
+    assert res["moved_transaction_count"] == 2
+    assert res["moved_pre_link_count"] == 1
+    assert res["merged_rule_count"] == 2
+
+    session.expire_all()
+    assert session.get(Category, src.id).archived_at is not None  # ty: ignore[unresolved-attribute]
+    assert session.get(Category, src_child.id).archived_at is not None  # ty: ignore[unresolved-attribute]
+    swiggy_rule = session.scalar(
+        select(MerchantTagMap).where(
+            MerchantTagMap.user_id == uid, MerchantTagMap.merchant_normalized == "swiggy"
+        )
+    )
+    assert swiggy_rule is not None
+    assert (swiggy_rule.category_id, swiggy_rule.hit_count, swiggy_rule.pinned) == (
+        tgt_sub.id,
+        5,
+        True,
+    )
+    assert swiggy_rule.last_used == newer_ts
+
+
+def test_merge_category_reparents_children_and_enforces_tenant_and_role_guards(
+    client: TestClient,
+    seeded_user: User,
+    session: Session,
+) -> None:
+    other = User(id=uuid4())
+    session.add(other)
+    session.flush()
+    foreign_target = Category(
+        user_id=other.id, name="ForeignTarget", kind="spend", color=P[0], nature="variable"
+    )
+    fallback = Category(
+        user_id=seeded_user.id,
+        name=FALLBACK_CATEGORY_NAME,
+        kind="spend",
+        color="#94a3b8",
+        nature="variable",
+        is_seeded=True,
+    )
+    cashback = Category(
+        user_id=seeded_user.id,
+        name="Cashback",
+        kind="spend",
+        color="#c98500",
+        nature="variable",
+        is_seeded=True,
+    )
+    inc = Category(user_id=seeded_user.id, name="Salary", kind="income", color="#008300")
+    src = Category(
+        user_id=seeded_user.id, name="SourceParent", kind="spend", color=P[0], nature="variable"
+    )
+    tgt_root = Category(
+        user_id=seeded_user.id, name="TargetRoot", kind="spend", color=P[2], nature="variable"
+    )
+    session.add_all([foreign_target, fallback, cashback, inc, src, tgt_root])
+    session.flush()
+    src_child = Category(user_id=seeded_user.id, name="MovedChild", kind="spend", parent_id=src.id)
+    session.add(src_child)
+    session.commit()
+
+    # 404 on missing or foreign source
+    assert (
+        client.post(
+            "/api/v1/categories/99999/merge", json={"target_category_id": tgt_root.id}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"/api/v1/categories/{foreign_target.id}/merge",
+            json={"target_category_id": tgt_root.id},
+        ).status_code
+        == 404
+    )
+
+    # 422 on fallback/cashback source
+    assert (
+        client.post(
+            f"/api/v1/categories/{fallback.id}/merge", json={"target_category_id": tgt_root.id}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/v1/categories/{cashback.id}/merge", json={"target_category_id": tgt_root.id}
+        ).status_code
+        == 422
+    )
+
+    # 422 on foreign target (ADR-0003), self, wrong kind, and own child
+    assert (
+        client.post(
+            f"/api/v1/categories/{src.id}/merge", json={"target_category_id": foreign_target.id}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/v1/categories/{src.id}/merge", json={"target_category_id": src.id}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/v1/categories/{src.id}/merge", json={"target_category_id": inc.id}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/v1/categories/{src.id}/merge", json={"target_category_id": src_child.id}
+        ).status_code
+        == 422
+    )
+
+    # Happy path with merge_children=False and root target reparents active child under target
+    ok = client.post(
+        f"/api/v1/categories/{src.id}/merge",
+        json={"target_category_id": tgt_root.id, "merge_children": False},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["reparented_child_ids"] == [src_child.id]
+    assert ok.json()["archived_category_ids"] == [src.id]
+    session.expire_all()
+    assert session.get(Category, src_child.id).parent_id == tgt_root.id  # ty: ignore[unresolved-attribute]
+
+
+def test_cashback_excluded_inheritance_and_root_patch_guards_422(
+    client: TestClient,
+    seeded_user: User,
+    session: Session,
+) -> None:
+    uid = seeded_user.id
+    excl_root = Category(
+        user_id=uid, name="Taxes & Levies", kind="spend", color=P[0], nature="excluded"
+    )
+    var_root = Category(user_id=uid, name="Rebates", kind="spend", color=P[1], nature="variable")
+    session.add_all([excl_root, var_root])
+    session.commit()
+
+    # Creating an inheriting "Cashback" child under an excluded root must 422
+    inherited_cb = client.post(
+        "/api/v1/categories",
+        json={"name": "Cashback", "kind": "spend", "parent_id": excl_root.id},
+    )
+    assert inherited_cb.status_code == 422
+
+    # Explicit non-excluded nature on that child succeeds
+    explicit_cb = client.post(
+        "/api/v1/categories",
+        json={
+            "name": "Cashback",
+            "kind": "spend",
+            "parent_id": excl_root.id,
+            "nature": "variable",
+        },
+    )
+    assert explicit_cb.status_code == 201
+
+    # Archive explicit child, create an inheriting one under var_root, then patch root -> excluded
+    assert client.delete(f"/api/v1/categories/{explicit_cb.json()['id']}").status_code == 204
+    recreated = client.post(
+        "/api/v1/categories",
+        json={"name": "Cashback", "kind": "spend", "parent_id": var_root.id},
+    )
+    assert recreated.status_code == 201
+    bad_root_patch = client.patch(f"/api/v1/categories/{var_root.id}", json={"nature": "excluded"})
+    assert bad_root_patch.status_code == 422
+
+
+def test_merge_category_edge_cases_archived_cashback_and_rule_collisions(
+    client: TestClient,
+    seeded_user: User,
+    axis_account,  # noqa: ANN001
+    session: Session,
+) -> None:
+    uid = seeded_user.id
+    now = datetime.now(UTC)
+    archived = Category(
+        user_id=uid,
+        name="ArchivedCat",
+        kind="spend",
+        color=P[0],
+        nature="variable",
+        archived_at=now,
+    )
+    rebates = Category(user_id=uid, name="Rebates", kind="spend", color=P[1], nature="variable")
+    excl_target = Category(user_id=uid, name="Taxes", kind="spend", color=P[2], nature="excluded")
+    src = Category(user_id=uid, name="OldTech", kind="spend", color=P[3], nature="variable")
+    tgt = Category(user_id=uid, name="Shopping", kind="spend", color=P[4], nature="variable")
+    session.add_all([archived, rebates, excl_target, src, tgt])
+    session.flush()
+
+    cb_child = Category(user_id=uid, name="Cashback", kind="spend", parent_id=rebates.id)
+    src_child = Category(user_id=uid, name="Gadgets", kind="spend", parent_id=src.id)
+    session.add_all([cb_child, src_child])
+    session.flush()
+
+    pair_in = Transaction(
+        user_id=uid,
+        account_id=axis_account.id,
+        date=now.date(),
+        amount_paise=500,
+        transaction_type="transfer",
+        merchant_raw="PAIR IN",
+        merchant_normalized="pair in",
+        category_id=None,
+        fingerprint="mc1" + "0" * 61,
+        source="manual",
+        confirmed_at=now,
+    )
+    session.add(pair_in)
+    session.flush()
+    session.add(
+        Transaction(
+            user_id=uid,
+            account_id=axis_account.id,
+            date=now.date(),
+            amount_paise=-500,
+            transaction_type="transfer",
+            merchant_raw="CHILD PRELINK",
+            merchant_normalized="child prelink",
+            category_id=None,
+            pre_link_category_id=src_child.id,
+            pre_link_type="spend",
+            transfer_pair_id=pair_in.id,
+            fingerprint="mc2" + "0" * 61,
+            source="manual",
+            confirmed_at=now,
+        )
+    )
+    session.add_all(
+        [
+            MerchantTagMap(
+                user_id=uid, merchant_normalized="amazon", category_id=src.id, hit_count=2
+            ),
+            MerchantTagMap(
+                user_id=uid,
+                merchant_normalized="amazon",
+                category_id=src_child.id,
+                hit_count=4,
+                pinned=True,
+            ),
+        ]
+    )
+    session.commit()
+
+    # Archived source -> 404; archived target -> 422
+    assert (
+        client.post(
+            f"/api/v1/categories/{archived.id}/merge", json={"target_category_id": tgt.id}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"/api/v1/categories/{src.id}/merge", json={"target_category_id": archived.id}
+        ).status_code
+        == 422
+    )
+
+    # Cannot merge or excluded-reparent a parent whose active child has role="cashback"
+    assert (
+        client.post(
+            f"/api/v1/categories/{rebates.id}/merge",
+            json={"target_category_id": tgt.id, "merge_children": True},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/api/v1/categories/{rebates.id}/merge",
+            json={"target_category_id": excl_target.id, "merge_children": False},
+        ).status_code
+        == 422
+    )
+
+    # Colliding rules on both source and active child + child pre_link_category_id collapse cleanly
+    res = client.post(
+        f"/api/v1/categories/{src.id}/merge",
+        json={"target_category_id": tgt.id, "merge_children": True},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["moved_pre_link_count"] == 1
+    assert body["merged_rule_count"] == 2
+    session.expire_all()
+    amz = session.scalar(
+        select(MerchantTagMap).where(
+            MerchantTagMap.user_id == uid, MerchantTagMap.merchant_normalized == "amazon"
+        )
+    )
+    assert amz is not None
+    assert (amz.category_id, amz.hit_count, amz.pinned) == (tgt.id, 6, True)
+
+
+def test_cashback_promote_rename_and_merge_reparent_guards_422(
+    client: TestClient,
+    seeded_user: User,
+    session: Session,
+) -> None:
+    """Promoting+renaming an excluded child to Cashback or merge-reparenting an excluded child
+    under Cashback must both return 422 rather than creating an excluded cashback category."""
+    uid = seeded_user.id
+    excl_root = Category(
+        user_id=uid, name="Taxes & Levies", kind="spend", color=P[0], nature="excluded"
+    )
+    fees_root = Category(user_id=uid, name="Fees", kind="spend", color=P[1], nature="variable")
+    session.add_all([excl_root, fees_root])
+    session.flush()
+
+    inheriting_child = Category(
+        user_id=uid, name="Temp Rebate", kind="spend", parent_id=excl_root.id, nature=None
+    )
+    excl_child = Category(
+        user_id=uid, name="Tax Surcharge", kind="spend", parent_id=fees_root.id, nature="excluded"
+    )
+    session.add_all([inheriting_child, excl_child])
+    session.commit()
+
+    # 1. Promote inheriting child of an excluded root while renaming it to "Cashback" -> 422
+    promote_resp = client.patch(
+        f"/api/v1/categories/{inheriting_child.id}",
+        json={"parent_id": None, "name": "Cashback"},
+    )
+    assert promote_resp.status_code == 422
+
+    # 2. Create Cashback root, then merge_children=False from fees_root (excluded child) -> 422
+    cashback_root = Category(
+        user_id=uid, name="Cashback", kind="spend", color=P[2], nature="variable"
+    )
+    session.add(cashback_root)
+    session.commit()
+
+    merge_resp = client.post(
+        f"/api/v1/categories/{fees_root.id}/merge",
+        json={"target_category_id": cashback_root.id, "merge_children": False},
+    )
+    assert merge_resp.status_code == 422
+    session.expire_all()
+    assert session.get(Category, fees_root.id).archived_at is None  # ty: ignore[unresolved-attribute]
+    assert session.get(Category, excl_child.id).parent_id == fees_root.id  # ty: ignore[unresolved-attribute]
+
+
+def test_rename_root_with_excluded_child_to_cashback_422(
+    client: TestClient,
+    seeded_user: User,
+    session: Session,
+) -> None:
+    """Renaming a non-excluded spend root with an excluded child to Cashback must 422."""
+    uid = seeded_user.id
+    fees_root = Category(user_id=uid, name="Fees", kind="spend", color=P[0], nature="variable")
+    session.add(fees_root)
+    session.flush()
+    excl_child = Category(
+        user_id=uid, name="Tax Surcharge", kind="spend", parent_id=fees_root.id, nature="excluded"
+    )
+    session.add(excl_child)
+    session.commit()
+
+    rename_resp = client.patch(
+        f"/api/v1/categories/{fees_root.id}",
+        json={"name": "Cashback"},
+    )
+    assert rename_resp.status_code == 422
+    session.expire_all()
+    assert session.get(Category, fees_root.id).name == "Fees"  # ty: ignore[unresolved-attribute]

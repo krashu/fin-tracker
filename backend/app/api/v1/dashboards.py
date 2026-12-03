@@ -18,19 +18,19 @@ from __future__ import annotations
 import calendar
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Annotated, Literal, NamedTuple
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, status
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.api.deps import CurrentUserId, SessionDep
 from app.core import clock
-from app.core.fiscal_year import parse_year
+from app.core.fiscal_year import parse_year, trailing_month_window
 from app.models import (
     Account,
     Category,
@@ -66,8 +66,15 @@ from app.schemas import (
     TopMerchantsResponse,
 )
 from app.schemas.net_worth import CashflowWaterfallResponse, YearTypeStr
-from app.services.category_colors import category_colors
-from app.services.category_service import CASHBACK_CATEGORY_NAME, INVESTMENT_TRANSFER_CATEGORY_NAME
+from app.services.category_colors import category_colors_for_rows
+from app.services.category_service import (
+    CASHBACK_CATEGORY_NAME,
+    excluded_income_category_ids,
+    excluded_spend_category_ids,
+    load_user_categories,
+    round_paise_div,
+    spend_category_ids_by_nature,
+)
 from app.services.fx_service import latest_rate
 from app.services.holdings_service import compute_holdings, summarize_holdings
 from app.services.merchant_alias import is_unknown_via, load_alias_resolver
@@ -200,90 +207,178 @@ def _require_ordered(start: date, end: date) -> None:
         )
 
 
-class IncomeExpense(NamedTuple):
-    """Signed totals over a date range. ``expense_paise`` is Σ(spend, signed)."""
+class PeriodMetrics(NamedTuple):
+    """Signed totals over a date range (living/earned separated from excluded)."""
 
     income_paise: int
     expense_paise: int
+    gross_spend_paise: int
+    excluded_income_paise: int
+    excluded_spend_paise: int
 
 
-def _investment_transfer_category_id(session: Session, *, user_id: UUID) -> int | None:
-    return session.scalar(
-        select(Category.id).where(
-            Category.user_id == user_id,
-            Category.name == INVESTMENT_TRANSFER_CATEGORY_NAME,
-        )
-    )
+def _not_excluded(excluded_ids: set[int]) -> ColumnElement[bool] | None:
+    """SQL predicate keeping uncategorized (NULL) and non-excluded category rows."""
+    if not excluded_ids:
+        return None
+    return or_(Transaction.category_id.is_(None), ~Transaction.category_id.in_(excluded_ids))
 
 
 def _period_transaction_metrics(
-    session: Session, *, user_id: UUID, start: date, end: date
-) -> tuple[int, int, int]:
-    """Single query returning (income_paise, expense_paise, gross_spend_paise) confirmed only."""
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    living_spend_clauses = [Transaction.transaction_type == "spend"]
-    if inv_cat_id is not None:
-        living_spend_clauses.append(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
-        )
+    session: Session,
+    *,
+    user_id: UUID,
+    start: date,
+    end: date,
+    cat_rows: Sequence[Category] | None = None,
+) -> PeriodMetrics:
+    """Single pass returning earned income, living expense/gross spend, and excluded totals."""
+    rows = cat_rows if cat_rows is not None else load_user_categories(session, user_id=user_id)
+    excl_spend = excluded_spend_category_ids(session, user_id=user_id, rows=rows)
+    excl_income = excluded_income_category_ids(session, user_id=user_id, rows=rows)
+
+    living_spend_clauses: list[ColumnElement[bool]] = [Transaction.transaction_type == "spend"]
+    if (f := _not_excluded(excl_spend)) is not None:
+        living_spend_clauses.append(f)
     is_living_spend = and_(*living_spend_clauses)
-    expense_sum = func.sum(
-        case(
-            (
-                is_living_spend,
-                Transaction.amount_paise,
-            ),
-            else_=0,
-        )
-    )
-    income_sum = func.sum(
-        case((Transaction.transaction_type == "income", Transaction.amount_paise), else_=0)
-    )
+
+    earned_income_clauses: list[ColumnElement[bool]] = [Transaction.transaction_type == "income"]
+    if (fi := _not_excluded(excl_income)) is not None:
+        earned_income_clauses.append(fi)
+    is_earned_income = and_(*earned_income_clauses)
+
+    expense_sum = func.sum(case((is_living_spend, Transaction.amount_paise), else_=0))
+    income_sum = func.sum(case((is_earned_income, Transaction.amount_paise), else_=0))
     gross_spend_sum = func.sum(
         case(
-            (
-                and_(
-                    is_living_spend,
-                    Transaction.amount_paise < 0,
-                ),
-                -Transaction.amount_paise,
-            ),
+            (and_(is_living_spend, Transaction.amount_paise < 0), -Transaction.amount_paise),
             else_=0,
         )
     )
-    stmt = select(expense_sum, income_sum, gross_spend_sum).where(
-        Transaction.user_id == user_id,
-        Transaction.transaction_type.in_(("spend", "income")),
-        Transaction.date >= start,
-        Transaction.date <= end,
+
+    excl_spend_sum = (
+        func.sum(
+            case(
+                (
+                    and_(
+                        Transaction.transaction_type == "spend",
+                        Transaction.category_id.in_(excl_spend),
+                    ),
+                    Transaction.amount_paise,
+                ),
+                else_=0,
+            )
+        )
+        if excl_spend
+        else literal(0)
     )
-    stmt = confirmed_only(stmt)
-    expense_raw, income_raw, gross_spend_raw = session.execute(stmt).one()
-    return (
-        int(income_raw or 0),
-        int(expense_raw or 0),
-        int(gross_spend_raw or 0),
+    excl_income_sum = (
+        func.sum(
+            case(
+                (
+                    and_(
+                        Transaction.transaction_type == "income",
+                        Transaction.category_id.in_(excl_income),
+                    ),
+                    Transaction.amount_paise,
+                ),
+                else_=0,
+            )
+        )
+        if excl_income
+        else literal(0)
+    )
+
+    stmt = confirmed_only(
+        select(
+            expense_sum,
+            income_sum,
+            gross_spend_sum,
+            excl_income_sum,
+            excl_spend_sum,
+        ).where(
+            Transaction.user_id == user_id,
+            Transaction.transaction_type.in_(("spend", "income")),
+            Transaction.date >= start,
+            Transaction.date <= end,
+        )
+    )
+    exp_raw, inc_raw, gross_raw, excl_inc_raw, excl_exp_raw = session.execute(stmt).one()
+    return PeriodMetrics(
+        income_paise=int(inc_raw or 0),
+        expense_paise=int(exp_raw or 0),
+        gross_spend_paise=int(gross_raw or 0),
+        excluded_income_paise=int(excl_inc_raw or 0),
+        excluded_spend_paise=int(excl_exp_raw or 0),
     )
 
 
-def _income_expense_sums(
-    session: Session, *, user_id: UUID, start: date, end: date
-) -> IncomeExpense:
-    """Signed income / expense totals over the inclusive ``[start, end]``, confirmed only.
+def _spend_baselines(
+    session: Session,
+    *,
+    user_id: UUID,
+    cat_rows: Sequence[Category] | None = None,
+) -> tuple[int, int]:
+    """Compute (trailing_12m_avg_paise, monthly_baseline_paise) cadence-aware burn estimates.
 
-    ``expense_paise`` is the signed Σ(spend, signed): negative on an ordinary window and
-    legitimately **positive** on a refund-dominant one, so callers must not clamp it.
-    ``transfer`` is excluded — intra-account movement is neither income nor spend.
-    Server-computed so no client can drift on the sign.
-
-    Returns a NamedTuple rather than a bare ``tuple[int, int]``: two same-typed
-    signed-paise values in positional order is a silent-swap hazard that would invert
-    income and expense with no type error to catch it.
+    ``trailing_12m_avg_paise`` smooths all living spend (``effective_nature`` in
+    ``fixed`` | ``variable``, plus uncategorized) across the trailing 12 calendar months.
+    ``monthly_baseline_paise`` sums ``fixed`` spend averaged over 12 months plus
+    ``variable`` (+ uncategorized) spend averaged over the trailing 3 months so lumpy
+    annual premiums/fees don't spike recent burn. Excluded spend is left out of both.
     """
-    income_paise, expense_paise, _ = _period_transaction_metrics(
-        session, user_id=user_id, start=start, end=end
+    today = clock.today()
+    start_12m, end_window = trailing_month_window(today, 12)
+    start_3m, _ = trailing_month_window(today, 3)
+
+    by_nature = spend_category_ids_by_nature(session, user_id=user_id, rows=cat_rows)
+    fixed_ids = by_nature["fixed"]
+    excl_ids = by_nature["excluded"]
+
+    if excl_ids:
+        living_pred: ColumnElement[bool] = or_(
+            Transaction.category_id.is_(None), ~Transaction.category_id.in_(excl_ids)
+        )
+    else:
+        living_pred = Transaction.id.is_not(None)
+
+    living_12m_sum = func.sum(case((living_pred, Transaction.amount_paise), else_=0))
+
+    if fixed_ids:
+        fixed_12m_sum = func.sum(
+            case((Transaction.category_id.in_(fixed_ids), Transaction.amount_paise), else_=0)
+        )
+    else:
+        fixed_12m_sum = literal(0)
+
+    non_var_ids = fixed_ids | excl_ids
+    var_cat_pred: ColumnElement[bool] = (
+        or_(Transaction.category_id.is_(None), ~Transaction.category_id.in_(non_var_ids))
+        if non_var_ids
+        else Transaction.id.is_not(None)
     )
-    return IncomeExpense(income_paise=income_paise, expense_paise=expense_paise)
+    var_3m_sum = func.sum(
+        case(
+            (and_(Transaction.date >= start_3m, var_cat_pred), Transaction.amount_paise),
+            else_=0,
+        )
+    )
+
+    stmt = confirmed_only(
+        select(living_12m_sum, fixed_12m_sum, var_3m_sum).where(
+            Transaction.user_id == user_id,
+            Transaction.transaction_type == "spend",
+            Transaction.date >= start_12m,
+            Transaction.date <= end_window,
+        )
+    )
+    living_raw, fixed_raw, var_raw = session.execute(stmt).one()
+    trailing_12m_avg_paise = max(0, round_paise_div(-int(living_raw or 0), 12))
+    monthly_baseline_paise = max(
+        0,
+        round_paise_div(-int(fixed_raw or 0) + 4 * -int(var_raw or 0), 12),
+    )
+    return trailing_12m_avg_paise, monthly_baseline_paise
 
 
 @router.get("/spend-by-category", response_model=SpendByCategoryResponse)
@@ -347,11 +442,13 @@ def spend_by_category(
             Transaction.date <= last,
         )
     )
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    if inv_cat_id is not None:
-        stmt = stmt.where(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
+    user_cats = load_user_categories(session, user_id=user_id)
+    if (
+        excl_pred := _not_excluded(
+            excluded_spend_category_ids(session, user_id=user_id, rows=user_cats)
         )
+    ) is not None:
+        stmt = stmt.where(excl_pred)
 
     stmt = (
         stmt.group_by(Transaction.category_id, Category.name, Category.parent_id, parent.name)
@@ -375,7 +472,7 @@ def spend_by_category(
     if label_id is not None:
         stmt = stmt.where(Transaction.labels.any(Label.id == label_id))
 
-    colors = category_colors(session, user_id=user_id)
+    colors = category_colors_for_rows(user_cats)
     rows = [
         SpendByCategoryRow(
             category_id=cat_id,
@@ -435,11 +532,10 @@ def spend_by_tag(
         # for equal totals (deterministic across runs / dialects).
         .order_by(tag_total.asc(), Label.id.asc())
     )
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    if inv_cat_id is not None:
-        grouped = grouped.where(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
-        )
+    excl_spend_ids = excluded_spend_category_ids(session, user_id=user_id)
+    excl_pred = _not_excluded(excl_spend_ids)
+    if excl_pred is not None:
+        grouped = grouped.where(excl_pred)
 
     grouped = confirmed_only(grouped)
     rows = [
@@ -455,10 +551,8 @@ def spend_by_tag(
         Transaction.date >= first,
         Transaction.date <= last,
     ]
-    if inv_cat_id is not None:
-        month_where.append(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
-        )
+    if excl_pred is not None:
+        month_where.append(excl_pred)
     total_stmt = confirmed_only(select(func.sum(Transaction.amount_paise)).where(*month_where))
     total_spend_paise = int(session.scalar(total_stmt) or 0)
 
@@ -516,9 +610,10 @@ def top_merchants(
         Transaction.date <= last,
         Transaction.merchant_normalized != "",
     ]
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    if inv_cat_id is not None:
-        where.append(or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id))
+    if (
+        excl_pred := _not_excluded(excluded_spend_category_ids(session, user_id=user_id))
+    ) is not None:
+        where.append(excl_pred)
     if label_id is not None:
         # EXISTS subquery (see spend_by_category / transactions.py) — no join-row
         # duplication of the grouped sum.
@@ -648,11 +743,10 @@ def spend_by_period(
         Transaction.date >= start,
         Transaction.date <= end,
     )
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    if inv_cat_id is not None:
-        stmt = stmt.where(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
-        )
+    if (
+        excl_pred := _not_excluded(excluded_spend_category_ids(session, user_id=user_id))
+    ) is not None:
+        stmt = stmt.where(excl_pred)
     # Board rows only (confirmed_at IS NOT NULL) — shared with spend_by_category.
     stmt = confirmed_only(stmt)
     # Optional F3a tag filter — EXISTS subquery (see spend_by_category).
@@ -704,15 +798,25 @@ def cashflow_by_period(
     """
     _require_ordered(start, end)
 
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
+    user_cats = load_user_categories(session, user_id=user_id)
+    excl_spend_ids = excluded_spend_category_ids(session, user_id=user_id, rows=user_cats)
+    excl_income_ids = excluded_income_category_ids(session, user_id=user_id, rows=user_cats)
+
+    income_pred: ColumnElement[bool] = Transaction.transaction_type == "income"
+    if (f_inc := _not_excluded(excl_income_ids)) is not None:
+        income_pred = and_(income_pred, f_inc)
+
+    spend_pred: ColumnElement[bool] = Transaction.transaction_type == "spend"
+    if (f_spend := _not_excluded(excl_spend_ids)) is not None:
+        spend_pred = and_(spend_pred, f_spend)
+
     stmt = select(
         Transaction.date,
         Transaction.amount_paise,
         Transaction.transaction_type,
-        Transaction.category_id,
     ).where(
         Transaction.user_id == user_id,
-        Transaction.transaction_type.in_(("spend", "income")),
+        or_(income_pred, spend_pred),
         Transaction.date >= start,
         Transaction.date <= end,
     )
@@ -724,13 +828,11 @@ def cashflow_by_period(
     # filter above is ever widened.
     income_totals: dict[str, int] = defaultdict(int)
     expense_totals: dict[str, int] = defaultdict(int)
-    for d, amt, ttype, cat_id in session.execute(stmt).all():
+    for d, amt, ttype in session.execute(stmt).all():
         period = _bucket_of(d, bucket).period
         if ttype == "income":
             income_totals[period] += amt
         elif ttype == "spend":
-            if inv_cat_id is not None and cat_id == inv_cat_id:
-                continue
             # Signed: refunds are the positive spend rows, so they net here.
             expense_totals[period] += amt
 
@@ -827,11 +929,10 @@ def spend_by_tag_by_period(
             Transaction.date <= end,
         )
     )
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    if inv_cat_id is not None:
-        stmt = stmt.where(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
-        )
+    if (
+        excl_pred := _not_excluded(excluded_spend_category_ids(session, user_id=user_id))
+    ) is not None:
+        stmt = stmt.where(excl_pred)
     # Board rows only (confirmed_at IS NOT NULL) — shared with the sibling routes.
     stmt = confirmed_only(stmt)
 
@@ -897,15 +998,15 @@ def period_totals(
     """
     _require_ordered(start, end)
 
-    income_paise, expense_paise = _income_expense_sums(
-        session, user_id=user_id, start=start, end=end
-    )
+    metrics = _period_transaction_metrics(session, user_id=user_id, start=start, end=end)
     return PeriodTotalsResponse(
         start=start,
         end=end,
-        income_paise=income_paise,
-        expense_paise=expense_paise,
-        net_paise=income_paise + expense_paise,
+        income_paise=metrics.income_paise,
+        expense_paise=metrics.expense_paise,
+        net_paise=metrics.income_paise + metrics.expense_paise,
+        excluded_income_paise=metrics.excluded_income_paise,
+        excluded_spend_paise=metrics.excluded_spend_paise,
     )
 
 
@@ -954,7 +1055,7 @@ def overview(
     FX-unavailable — excluded from the rollup and surfaced via
     ``fx_unavailable_count`` (cf. /holdings, /portfolio), never silently dropped.
 
-    **income / expense / net** come from the same :func:`_income_expense_sums` helper
+    **income / expense / net** come from the same :func:`_period_transaction_metrics` helper
     ``period-totals`` calls, over this period's window — one implementation, so the
     two endpoints cannot report different totals for the same period. ``expense`` is
     the signed Σ(spend, signed) ≤ 0, ``net`` = income + expense. ``transfer`` is
@@ -1035,11 +1136,10 @@ def overview(
             Transaction.date <= last,
         )
     )
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    if inv_cat_id is not None:
-        ytd_stmt = ytd_stmt.where(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
-        )
+    user_cats = load_user_categories(session, user_id=user_id)
+    excl_spend = excluded_spend_category_ids(session, user_id=user_id, rows=user_cats)
+    if (excl_pred := _not_excluded(excl_spend)) is not None:
+        ytd_stmt = ytd_stmt.where(excl_pred)
     ytd_stmt = ytd_stmt.group_by(Transaction.account_id)
     ytd_stmt = confirmed_only(ytd_stmt)
     # Three accumulators, not four: `spend_ytd_paise` below is the signed net
@@ -1092,9 +1192,15 @@ def overview(
         a.balance_paise for a in accounts if a.type not in NET_WORTH_EXCLUDED_TYPES
     )
 
-    # Period income / expense / gross spend:
-    income_paise, expense_paise, gross_spend_paise = _period_transaction_metrics(
-        session, user_id=user_id, start=first, end=last
+    # Period earned income / living expense / excluded flows + cadence-aware baselines:
+    metrics = _period_transaction_metrics(
+        session, user_id=user_id, start=first, end=last, cat_rows=user_cats
+    )
+    income_paise = metrics.income_paise
+    expense_paise = metrics.expense_paise
+    gross_spend_paise = metrics.gross_spend_paise
+    trailing_12m_avg_paise, monthly_baseline_paise = _spend_baselines(
+        session, user_id=user_id, cat_rows=user_cats
     )
 
     # Portfolio current value: skip null-NAV holdings (count as 0). USD holdings convert
@@ -1132,6 +1238,8 @@ def overview(
         )
     )
     fronted_peer_stmt = confirmed_only(fronted_peer_stmt)
+    if excl_pred is not None:
+        fronted_peer_stmt = fronted_peer_stmt.where(excl_pred)
     fronted_peer_entries_paise = int(session.scalar(fronted_peer_stmt) or 0)
     net_personal_spend_paise = max(0, gross_spend_paise - fronted_peer_entries_paise)
 
@@ -1185,6 +1293,10 @@ def overview(
         fronted_card_usage_paise=fronted_card_usage_paise,
         peer_receivables_paise=peer_rec_paise,
         peer_payables_paise=peer_pay_paise,
+        excluded_income_paise=metrics.excluded_income_paise,
+        excluded_spend_paise=metrics.excluded_spend_paise,
+        trailing_12m_avg_paise=trailing_12m_avg_paise,
+        monthly_baseline_paise=monthly_baseline_paise,
     )
 
 
@@ -1325,18 +1437,6 @@ def tagging_stats(
     )
 
 
-def _trailing_month_window(today: date, months: int) -> tuple[date, date]:
-    """Whole calendar months ending in ``today``'s month, current month included.
-
-    Returns the first day of the oldest month and the last day of ``today``'s
-    month, so a future-dated row later this month still counts.
-    """
-    idx = today.year * 12 + today.month - 1 - (months - 1)
-    first = date(idx // 12, idx % 12 + 1, 1)
-    last = today.replace(day=calendar.monthrange(today.year, today.month)[1])
-    return first, last
-
-
 @dataclass(slots=True)
 class _TrendAcc:
     name: str | None
@@ -1368,7 +1468,7 @@ def category_trend(
     Colours come from ``category_colors`` (ADR-0012 rule 7): the parent's ``display_color`` on
     each parent, and each series' rotated ``series`` colour on its subcategory.
     """
-    first, last = _trailing_month_window(clock.today(), months)
+    first, last = trailing_month_window(clock.today(), months)
     periods = list(_iter_periods(first, last, "month"))
     slot = {p: i for i, p in enumerate(periods)}
 
@@ -1399,11 +1499,13 @@ def category_trend(
             Transaction.date <= last,
         )
     )
-    inv_cat_id = _investment_transfer_category_id(session, user_id=user_id)
-    if inv_cat_id is not None:
-        stmt = stmt.where(
-            or_(Transaction.category_id.is_(None), Transaction.category_id != inv_cat_id)
+    user_cats = load_user_categories(session, user_id=user_id)
+    if (
+        excl_pred := _not_excluded(
+            excluded_spend_category_ids(session, user_id=user_id, rows=user_cats)
         )
+    ) is not None:
+        stmt = stmt.where(excl_pred)
     stmt = confirmed_only(stmt)
     if label_id is not None:
         stmt = stmt.where(Transaction.labels.any(Label.id == label_id))
@@ -1438,7 +1540,7 @@ def category_trend(
             )
         sub.totals[i] += amt
 
-    colors = category_colors(session, user_id=user_id)
+    colors = category_colors_for_rows(user_cats)
     ordered = sorted(accs.items(), key=lambda kv: (kv[0] is None, sum(kv[1].totals), kv[0] or 0))
     parents = [
         CategoryTrendParent(

@@ -86,22 +86,23 @@ def test_register_provisions_default_categories(unauth_client: TestClient) -> No
     parents = [c for c in cats if c["parent_id"] is None]
     children = [c for c in cats if c["parent_id"] is not None]
 
-    expected_parent_names = (
-        {name for name, _, _ in _DEFAULT_SPEND_TAXONOMY}
-        | {name for name, _, _ in _DEFAULT_INCOME_TAXONOMY}
-        | {"system:investment_transfer"}
-    )
+    expected_parent_names = {name for name, _, _ in _DEFAULT_SPEND_TAXONOMY} | {
+        name for name, _, _ in _DEFAULT_INCOME_TAXONOMY
+    }
     expected_child_names = {sub for _, _, subs in _DEFAULT_SPEND_TAXONOMY for sub in subs} | {
         sub for _, _, subs in _DEFAULT_INCOME_TAXONOMY for sub in subs
     }
 
     assert {c["name"] for c in parents} == expected_parent_names
     assert {c["name"] for c in children} == expected_child_names
-    assert len(parents) == len(_DEFAULT_SPEND_TAXONOMY) + len(_DEFAULT_INCOME_TAXONOMY) + 1
+    assert len(parents) == len(_DEFAULT_SPEND_TAXONOMY) + len(_DEFAULT_INCOME_TAXONOMY)
     assert len(children) == len(expected_child_names)
     assert all(c["is_seeded"] for c in cats)  # app defaults, not user-created
     assert all(c["color"] for c in parents)  # parent colors provisioned, none null
     assert all(c["color"] is None for c in children)  # seeded children inherit (decision #5)
+    assert all(c["nature"] is not None for c in parents if c["kind"] == "spend")
+    assert all(c["nature"] in (None, "excluded") for c in parents if c["kind"] == "income")
+    assert all(c["display_icon"] for c in cats)
 
 
 def test_register_duplicate_email_409(unauth_client: TestClient) -> None:

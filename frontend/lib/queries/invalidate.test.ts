@@ -27,6 +27,7 @@ describe("TanStack Query Invalidation Contract (lib/queries/invalidate.ts)", () 
     qc.setQueryData(["candidates", "batch-100"], [{ id: 3 }]);
     qc.setQueryData(["accounts"], [{ id: 1, name: "Salary Account" }]);
     qc.setQueryData(["categories"], [{ id: 1, name: "Dining" }]);
+    qc.setQueryData(["categories", { includeStats: true }], [{ id: 1, name: "Dining", txn_count: 3 }]);
 
     const cache = qc.getQueryCache();
 
@@ -43,6 +44,7 @@ describe("TanStack Query Invalidation Contract (lib/queries/invalidate.ts)", () 
     expect(getQuery(["candidates", "batch-100"])?.isStale()).toBe(false);
     expect(getQuery(["accounts"])?.isStale()).toBe(false);
     expect(getQuery(["categories"])?.isStale()).toBe(false);
+    expect(getQuery(["categories", { includeStats: true }])?.isStale()).toBe(false);
 
     // Call invalidation contract
     invalidateRules(qc);
@@ -61,7 +63,8 @@ describe("TanStack Query Invalidation Contract (lib/queries/invalidate.ts)", () 
     expect(getQuery(["candidates", 42])?.isStale()).toBe(true);
     expect(getQuery(["candidates", "batch-100"])?.isStale()).toBe(true);
 
-    // Verified: Completely unrelated queries remain untouched
+    // Verified: Category stats invalidated for Settings counts while plain picker list stays fresh
+    expect(getQuery(["categories", { includeStats: true }])?.isStale()).toBe(true);
     expect(getQuery(["accounts"])?.isStale()).toBe(false);
     expect(getQuery(["categories"])?.isStale()).toBe(false);
   });

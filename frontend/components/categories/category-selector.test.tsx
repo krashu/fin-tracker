@@ -14,6 +14,10 @@ const mockCategories: CategoryRead[] = [
     display_color: "#ff5500",
     parent_id: null,
     role: null,
+    nature: "variable",
+    effective_nature: "variable",
+    icon: "utensils",
+    display_icon: "utensils",
   },
   {
     id: 2,
@@ -25,6 +29,10 @@ const mockCategories: CategoryRead[] = [
     display_color: "#ff5500",
     parent_id: 1,
     role: null,
+    nature: null,
+    effective_nature: "variable",
+    icon: null,
+    display_icon: "utensils",
   },
   {
     id: 3,
@@ -36,6 +44,10 @@ const mockCategories: CategoryRead[] = [
     display_color: "#ff5500",
     parent_id: 1,
     role: null,
+    nature: null,
+    effective_nature: "variable",
+    icon: null,
+    display_icon: "utensils",
   },
   {
     id: 5,
@@ -47,6 +59,10 @@ const mockCategories: CategoryRead[] = [
     display_color: "#ff5500",
     parent_id: 1,
     role: null,
+    nature: null,
+    effective_nature: "variable",
+    icon: null,
+    display_icon: "utensils",
   },
   {
     id: 6,
@@ -58,6 +74,10 @@ const mockCategories: CategoryRead[] = [
     display_color: "#ff5500",
     parent_id: 1,
     role: null,
+    nature: null,
+    effective_nature: "variable",
+    icon: null,
+    display_icon: "utensils",
   },
   {
     id: 4,
@@ -69,6 +89,10 @@ const mockCategories: CategoryRead[] = [
     display_color: "#00aa00",
     parent_id: null,
     role: null,
+    nature: null,
+    effective_nature: null,
+    icon: "briefcase",
+    display_icon: "briefcase",
   },
 ];
 
@@ -192,6 +216,10 @@ describe("CategorySelector", () => {
         display_color: "#ff5500",
         parent_id: null,
         role: null,
+        nature: "variable",
+        effective_nature: "variable",
+        icon: null,
+        display_icon: "tag",
       },
     ];
 

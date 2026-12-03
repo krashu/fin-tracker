@@ -99,7 +99,15 @@ class WaterfallStep(BaseModel):
     label: str
     amount_paise: int  # Signed: positive for inflow, negative for outflow
     cumulative_paise: int  # Cumulative level after this step
-    kind: Literal["income", "expense", "peer", "investment", "surplus"]
+    kind: Literal[
+        "income",
+        "excluded_income",
+        "expense",
+        "excluded_spend",
+        "peer",
+        "investment",
+        "surplus",
+    ]
     display_color: str | None = None
 
 
@@ -111,7 +119,9 @@ class CashflowWaterfallResponse(BaseModel):
     start_date: date
     end_date: date
     gross_income_paise: int
+    excluded_income_paise: int = 0
     total_living_expenses_paise: int  # Signed negative
+    excluded_spend_paise: int = 0  # Non-investment excluded spend (e.g. Taxes & Prepayments)
     expense_categories: list[WaterfallCategoryItem]
     peer_net_paise: int  # Signed: positive if repayments received, negative if fronted
     investment_transfers_paise: int  # Signed negative

@@ -430,7 +430,12 @@ def test_list_filter_by_category_cross_user_parent_returns_empty_not_other_users
     session.add(other_account)
     session.flush()
     other_parent = Category(
-        color="#2a78d6", user_id=other_user.id, name="Foreign Parent", kind="spend", is_seeded=False
+        color="#2a78d6",
+        user_id=other_user.id,
+        name="Foreign Parent",
+        kind="spend",
+        nature="variable",
+        is_seeded=False,
     )
     session.add(other_parent)
     session.flush()
@@ -1116,7 +1121,14 @@ def _seed_category(
     name: str = "Food",
     kind: CategoryKindStr = "spend",
 ) -> Category:
-    cat = Category(color="#2a78d6", user_id=user_id, name=name, kind=kind, is_seeded=False)
+    cat = Category(
+        color="#2a78d6",
+        user_id=user_id,
+        name=name,
+        kind=kind,
+        nature="variable" if kind == "spend" else None,
+        is_seeded=False,
+    )
     session.add(cat)
     session.commit()
     session.refresh(cat)
@@ -1193,7 +1205,13 @@ def test_patch_transaction_foreign_user_category_422(
     other = User(id=uuid4())
     session.add(other)
     session.flush()
-    foreign_cat = Category(color="#2a78d6", user_id=other.id, name="ForeignFood", is_seeded=False)
+    foreign_cat = Category(
+        color="#2a78d6",
+        user_id=other.id,
+        name="ForeignFood",
+        nature="variable",
+        is_seeded=False,
+    )
     session.add(foreign_cat)
     session.commit()
     session.refresh(foreign_cat)
@@ -1868,7 +1886,13 @@ def test_post_foreign_user_category_422(
     other = User(id=uuid4())
     session.add(other)
     session.flush()
-    foreign_cat = Category(color="#2a78d6", user_id=other.id, name="ForeignFood", is_seeded=False)
+    foreign_cat = Category(
+        color="#2a78d6",
+        user_id=other.id,
+        name="ForeignFood",
+        nature="variable",
+        is_seeded=False,
+    )
     session.add(foreign_cat)
     session.commit()
     session.refresh(foreign_cat)

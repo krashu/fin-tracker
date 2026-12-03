@@ -51,7 +51,7 @@ from tests.aware_guard import install_aware_write_guard
 
 
 def _category(session: Session, user_id: object, name: str) -> Category:
-    c = Category(color="#2a78d6", user_id=user_id, name=name)
+    c = Category(color="#2a78d6", user_id=user_id, name=name, nature="variable")
     session.add(c)
     session.flush()
     return c

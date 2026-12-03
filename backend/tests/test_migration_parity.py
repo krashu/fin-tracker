@@ -445,6 +445,8 @@ _ARCHIVED_SEEDS = frozenset(
         ("Loan EMIs & Repayments", "spend"),
         ("Home & Personal Loans", "spend"),
         ("Shared Expenses & Splits", "spend"),
+        ("Income", "income"),
+        ("system:investment_transfer", "spend"),
     }
 )
 
@@ -469,10 +471,11 @@ def test_default_categories_seeded() -> None:
             taxonomy = [("spend", entry) for entry in _DEFAULT_SPEND_TAXONOMY] + [
                 ("income", entry) for entry in _DEFAULT_INCOME_TAXONOMY
             ]
-            expected_parents = {(name, kind) for kind, (name, _, _) in taxonomy} | {
-                ("system:investment_transfer", "spend")
-            }
+            expected_parents = {(name, kind) for kind, (name, _, _) in taxonomy}
             assert {(c.name, c.kind) for c in parents} == expected_parents
+            assert all(c.nature is not None for c in parents if c.kind == "spend")
+            assert all(c.nature in (None, "excluded") for c in parents if c.kind == "income")
+            assert all(c.icon is not None for c in parents)
 
             # A per-parent child-NAME set, not just a count — a same-count swap between two
             # siblings (e.g. a typo trading "Coffee & Tea" for something else) would still
@@ -516,9 +519,13 @@ def test_provisioning_matches_migration_seed() -> None:
             )
 
             migrated_set = {
-                (c.name, c.kind, c.parent_id is not None, c.color) for c in migrated_cats
+                (c.name, c.kind, c.parent_id is not None, c.color, c.nature, c.icon)
+                for c in migrated_cats
             }
-            fresh_set = {(c.name, c.kind, c.parent_id is not None, c.color) for c in fresh_cats}
+            fresh_set = {
+                (c.name, c.kind, c.parent_id is not None, c.color, c.nature, c.icon)
+                for c in fresh_cats
+            }
             assert migrated_set == fresh_set
     finally:
         eng.dispose()
@@ -797,12 +804,14 @@ def test_default_categories_downgrade_removes_seeded_only() -> None:
                         color="#2a78d6",
                         user_id=get_settings().v1_user_id,
                         name="UserMade",
+                        nature="variable",
                         is_seeded=False,
                     ),
                     Category(
                         color="#2a78d6",
                         user_id=get_settings().v1_user_id,
                         name="ArchivedUserMade",
+                        nature="variable",
                         is_seeded=False,
                         archived_at=now,
                     ),
@@ -810,6 +819,7 @@ def test_default_categories_downgrade_removes_seeded_only() -> None:
                         color="#2a78d6",
                         user_id=get_settings().v1_user_id,
                         name="ArchivedSeeded",
+                        nature="variable",
                         is_seeded=True,
                         archived_at=now,
                     ),
@@ -3472,6 +3482,7 @@ _REV_SPEND_SEAM = "0051_spend_seam_and_investment_transfer"
 _REV_MARKET_PRICING = "0052_market_pricing"
 _REV_PORTFOLIO_DAILY_SNAPSHOTS = "0053_portfolio_daily_snapshots"
 _REV_ALLOCATION_TARGETS = "0054_allocation_targets"
+_REV_CATEGORY_NATURE_ICON = "0055_category_nature_icon_and_taxonomy"
 
 
 @pytest.mark.slow
@@ -3982,5 +3993,475 @@ def test_0054_upgrade_creates_allocation_targets() -> None:
         # Re-upgrade to head
         with eng.begin() as conn:
             command.upgrade(_alembic_cfg(conn), "head")
+    finally:
+        eng.dispose()
+
+
+@pytest.mark.slow
+def test_0055_retires_system_investment_transfer_and_downgrades_cleanly() -> None:
+    """Migration 0055 must retire ``system:investment_transfer`` into ``Investments & Savings``
+    (transactions, pre_link_category_id, and folded rules), flatten ``Income ->``, add CHECK
+    constraints while preserving partial indexes, and downgrade cleanly back to 0054."""
+    eng = _migration_engine()
+    try:
+        with eng.begin() as conn:
+            command.upgrade(_alembic_cfg(conn), _down_revision_of(_REV_CATEGORY_NATURE_ICON))
+
+        uid_bytes = uuid.uuid4().bytes
+        uid_hex = uuid.UUID(bytes=uid_bytes).hex
+        with eng.begin() as conn:
+            conn.execute(text("INSERT INTO users (id) VALUES (:u)"), {"u": uid_hex})
+            conn.execute(
+                text(
+                    "INSERT INTO accounts (user_id, name, type, opening_balance_paise, currency) "
+                    "VALUES (:u, 'HDFC', 'bank', 0, 'INR')"
+                ),
+                {"u": uid_hex},
+            )
+            acct_id = conn.execute(
+                text("SELECT id FROM accounts WHERE user_id = :u"), {"u": uid_hex}
+            ).scalar_one()
+
+            for name, kind, color, parent in (
+                ("Investments & Savings", "spend", "#008300", None),
+                ("system:investment_transfer", "spend", "#64748b", None),
+                ("Housing & Utilities", "spend", "#123456", None),
+                ("Shopping", "spend", "#abcdef", None),
+                ("Income", "income", "#008300", None),
+                ("Other", "spend", "#94a3b8", None),
+                ("Other", "income", "#94a3b8", None),
+                ("Hobby", "spend", "#2a78d6", None),
+            ):
+                conn.execute(
+                    text(
+                        "INSERT INTO categories "
+                        "(user_id, parent_id, name, kind, is_seeded, color) "
+                        "VALUES (:u, :p, :n, :k, 1, :c)"
+                    ),
+                    {"u": uid_hex, "p": parent, "n": name, "k": kind, "c": color},
+                )
+            inc_id = conn.execute(
+                text(
+                    "SELECT id FROM categories WHERE user_id = :u AND name = 'Income' "
+                    "AND kind = 'income'"
+                ),
+                {"u": uid_hex},
+            ).scalar_one()
+            for child_name, child_color in (
+                ("Salary", "#654321"),
+                ("Custom Income Child", None),
+            ):
+                conn.execute(
+                    text(
+                        "INSERT INTO categories "
+                        "(user_id, parent_id, name, kind, is_seeded, color) "
+                        "VALUES (:u, :p, :n, 'income', 1, :c)"
+                    ),
+                    {"u": uid_hex, "p": inc_id, "n": child_name, "c": child_color},
+                )
+            sys_id = conn.execute(
+                text(
+                    "SELECT id FROM categories WHERE user_id = :u "
+                    "AND name = 'system:investment_transfer'"
+                ),
+                {"u": uid_hex},
+            ).scalar_one()
+            inv_id = conn.execute(
+                text(
+                    "SELECT id FROM categories WHERE user_id = :u "
+                    "AND name = 'Investments & Savings'"
+                ),
+                {"u": uid_hex},
+            ).scalar_one()
+
+            conn.execute(
+                text(
+                    "INSERT INTO accounts (user_id, name, type, opening_balance_paise, currency) "
+                    "VALUES (:u, 'Axis CC', 'credit_card', 0, 'INR')"
+                ),
+                {"u": uid_hex},
+            )
+            cc_id = conn.execute(
+                text("SELECT id FROM accounts WHERE user_id = :u AND name = 'Axis CC'"),
+                {"u": uid_hex},
+            ).scalar_one()
+
+            conn.execute(
+                text(
+                    "INSERT INTO transactions (user_id, account_id, date, amount_paise, "
+                    "transaction_type, merchant_raw, merchant_normalized, category_id, "
+                    "pre_link_category_id, fingerprint, source, occurrence, confirmed_at) "
+                    "VALUES (:u, :a, '2026-05-01', -100000, 'spend', 'SIP', 'sip', :sys, NULL, "
+                    ":fp, 'manual', 0, '2026-05-01 00:00:00')"
+                ),
+                {"u": uid_hex, "a": acct_id, "sys": sys_id, "fp": "a" * 64},
+            )
+            pair_id = conn.execute(
+                text(
+                    "INSERT INTO transactions (user_id, account_id, date, amount_paise, "
+                    "transaction_type, merchant_raw, merchant_normalized, category_id, "
+                    "pre_link_category_id, fingerprint, source, occurrence, confirmed_at) "
+                    "VALUES (:u, :a, '2026-05-01', 100000, 'transfer', 'XFER IN', 'xfer in', "
+                    "NULL, NULL, :fp, 'manual', 0, '2026-05-01 00:00:00') RETURNING id"
+                ),
+                {"u": uid_hex, "a": cc_id, "fp": "c" * 64},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO transactions (user_id, account_id, date, amount_paise, "
+                    "transaction_type, merchant_raw, merchant_normalized, category_id, "
+                    "pre_link_category_id, pre_link_type, transfer_pair_id, fingerprint, "
+                    "source, occurrence, confirmed_at) "
+                    "VALUES (:u, :a, '2026-05-01', -100000, 'transfer', 'XFER OUT', "
+                    "'xfer out', NULL, :sys, 'spend', :pair, :fp, 'manual', 0, "
+                    "'2026-05-01 00:00:00')"
+                ),
+                {"u": uid_hex, "a": acct_id, "sys": sys_id, "pair": pair_id, "fp": "b" * 64},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO merchant_tag_map "
+                    "(user_id, merchant_normalized, category_id, hit_count, pinned) "
+                    "VALUES (:u, 'zerodha sip', :sys, 3, 1), (:u, 'zerodha sip', :inv, 2, 0)"
+                ),
+                {"u": uid_hex, "sys": sys_id, "inv": inv_id},
+            )
+
+        with eng.begin() as conn:
+            command.upgrade(_alembic_cfg(conn), _REV_CATEGORY_NATURE_ICON)
+
+        with eng.connect() as conn:
+            sys_arch = conn.execute(
+                text("SELECT archived_at FROM categories WHERE id = :id"),
+                {"id": sys_id},
+            ).scalar_one()
+            assert sys_arch is not None
+
+            spend_cat = conn.execute(
+                text(
+                    "SELECT category_id FROM transactions WHERE user_id = :u AND fingerprint = :fp"
+                ),
+                {"u": uid_hex, "fp": "a" * 64},
+            ).scalar_one()
+            assert spend_cat == inv_id
+
+            pre_link_cat = conn.execute(
+                text(
+                    "SELECT pre_link_category_id FROM transactions "
+                    "WHERE user_id = :u AND fingerprint = :fp"
+                ),
+                {"u": uid_hex, "fp": "b" * 64},
+            ).scalar_one()
+            assert pre_link_cat == inv_id
+
+            tag_rows = conn.execute(
+                text(
+                    "SELECT category_id, hit_count, pinned FROM merchant_tag_map "
+                    "WHERE user_id = :u AND merchant_normalized = 'zerodha sip'"
+                ),
+                {"u": uid_hex},
+            ).all()
+            assert len(tag_rows) == 1
+            assert tag_rows[0].category_id == inv_id
+            assert tag_rows[0].hit_count == 5
+            assert bool(tag_rows[0].pinned) is True
+
+            hobby_nature = conn.execute(
+                text("SELECT nature FROM categories WHERE user_id = :u AND name = 'Hobby'"),
+                {"u": uid_hex},
+            ).scalar_one()
+            assert hobby_nature == "variable"
+
+            # User-customized root (existing & renamed) & promoted child colors survive 0055 intact
+            housing_row = conn.execute(
+                text(
+                    "SELECT color, nature, icon FROM categories "
+                    "WHERE user_id = :u AND name = 'Housing & Utilities'"
+                ),
+                {"u": uid_hex},
+            ).one()
+            assert (housing_row.color, housing_row.nature, housing_row.icon) == (
+                "#123456",
+                "fixed",
+                "home",
+            )
+            shopping_row = conn.execute(
+                text(
+                    "SELECT color, nature, icon FROM categories "
+                    "WHERE user_id = :u AND name = 'Shopping & Personal Care'"
+                ),
+                {"u": uid_hex},
+            ).one()
+            assert (shopping_row.color, shopping_row.nature, shopping_row.icon) == (
+                "#abcdef",
+                "variable",
+                "shopping-bag",
+            )
+            sal_row = conn.execute(
+                text(
+                    "SELECT parent_id, color, icon FROM categories "
+                    "WHERE user_id = :u AND name = 'Salary & Bonus'"
+                ),
+                {"u": uid_hex},
+            ).one()
+            assert (sal_row.parent_id, sal_row.color, sal_row.icon) == (
+                None,
+                "#654321",
+                "briefcase",
+            )
+
+            inc_arch = conn.execute(
+                text("SELECT archived_at FROM categories WHERE id = :id"),
+                {"id": inc_id},
+            ).scalar_one()
+            assert inc_arch is not None
+            custom_inc = conn.execute(
+                text(
+                    "SELECT parent_id, color FROM categories "
+                    "WHERE user_id = :u AND name = 'Custom Income Child'"
+                ),
+                {"u": uid_hex},
+            ).one()
+            assert custom_inc.parent_id is None
+            assert custom_inc.color is not None
+            idx_sql_up = conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE name = 'uq_categories_active_user_name'")
+            ).scalar_one_or_none()
+            assert idx_sql_up is not None and "archived_at IS NULL" in idx_sql_up
+
+        with eng.begin() as conn:
+            command.downgrade(_alembic_cfg(conn), _down_revision_of(_REV_CATEGORY_NATURE_ICON))
+
+        with eng.connect() as conn:
+            cols = {c["name"] for c in inspect(conn).get_columns("categories")}
+            assert "nature" not in cols
+            assert "icon" not in cols
+            sys_restored = conn.execute(
+                text("SELECT archived_at FROM categories WHERE id = :id"),
+                {"id": sys_id},
+            ).scalar_one()
+            assert sys_restored is None
+            idx_sql_down = conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE name = 'uq_categories_active_user_name'")
+            ).scalar_one_or_none()
+            assert idx_sql_down is not None and "archived_at IS NULL" in idx_sql_down
+
+        with eng.begin() as conn:
+            command.upgrade(_alembic_cfg(conn), "head")
+    finally:
+        eng.dispose()
+
+
+@pytest.mark.slow
+def test_0055_edge_cases_subcat_collisions_auto_category_fk_and_missing_inv_root() -> None:
+    """Locks 0055 depth-2 cap, auto_category_id FK preservation, and missing-root reversibility."""
+    eng = _migration_engine()
+    try:
+        with eng.begin() as conn:
+            command.upgrade(_alembic_cfg(conn), _down_revision_of(_REV_CATEGORY_NATURE_ICON))
+
+        uid_a = uuid.uuid4().hex
+        uid_b = uuid.uuid4().hex
+        with eng.begin() as conn:
+            for uid in (uid_a, uid_b):
+                conn.execute(text("INSERT INTO users (id) VALUES (:u)"), {"u": uid})
+                conn.execute(
+                    text(
+                        "INSERT INTO accounts "
+                        "(user_id, name, type, opening_balance_paise, currency) "
+                        "VALUES (:u, 'HDFC', 'bank', 0, 'INR')"
+                    ),
+                    {"u": uid},
+                )
+
+            acct_a = conn.execute(
+                text("SELECT id FROM accounts WHERE user_id = :u"), {"u": uid_a}
+            ).scalar_one()
+
+            # User A: system:investment_transfer WITHOUT "Investments & Savings",
+            # Healthcare root (receives Gym & Fitness), Other root, and CustomRoot with
+            # a user subcategory already named "Taxes & Prepayments".
+            for name, kind, color in (
+                ("system:investment_transfer", "spend", "#64748b"),
+                ("Healthcare", "spend", "#e34948"),
+                ("Other", "spend", "#94a3b8"),
+                ("CustomRoot", "spend", "#2a78d6"),
+            ):
+                conn.execute(
+                    text(
+                        "INSERT INTO categories "
+                        "(user_id, parent_id, name, kind, is_seeded, color) "
+                        "VALUES (:u, NULL, :n, :k, 1, :c)"
+                    ),
+                    {"u": uid_a, "n": name, "k": kind, "c": color},
+                )
+            custom_a = conn.execute(
+                text("SELECT id FROM categories WHERE user_id = :u AND name = 'CustomRoot'"),
+                {"u": uid_a},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO categories "
+                    "(user_id, parent_id, name, kind, is_seeded, color) "
+                    "VALUES (:u, :p, 'Taxes & Prepayments', 'spend', 0, NULL)"
+                ),
+                {"u": uid_a, "p": custom_a},
+            )
+
+            # User B: Banking root with active subcategory named "Investments & Savings",
+            # active system:investment_transfer, and Income wrapper -> Investment Returns.
+            for name, kind, color in (
+                ("Banking", "spend", "#2a78d6"),
+                ("system:investment_transfer", "spend", "#64748b"),
+                ("Income", "income", "#008300"),
+                ("Other", "spend", "#94a3b8"),
+                ("Other", "income", "#94a3b8"),
+            ):
+                conn.execute(
+                    text(
+                        "INSERT INTO categories "
+                        "(user_id, parent_id, name, kind, is_seeded, color) "
+                        "VALUES (:u, NULL, :n, :k, 1, :c)"
+                    ),
+                    {"u": uid_b, "n": name, "k": kind, "c": color},
+                )
+            bank_b = conn.execute(
+                text("SELECT id FROM categories WHERE user_id = :u AND name = 'Banking'"),
+                {"u": uid_b},
+            ).scalar_one()
+            inc_b = conn.execute(
+                text("SELECT id FROM categories WHERE user_id = :u AND name = 'Income'"),
+                {"u": uid_b},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO categories "
+                    "(user_id, parent_id, name, kind, is_seeded, color) "
+                    "VALUES (:u, :p, 'Investments & Savings', 'spend', 0, NULL)"
+                ),
+                {"u": uid_b, "p": bank_b},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO categories "
+                    "(user_id, parent_id, name, kind, is_seeded, color) "
+                    "VALUES (:u, :p, 'Investment Returns', 'income', 1, NULL)"
+                ),
+                {"u": uid_b, "p": inc_b},
+            )
+
+        with eng.begin() as conn:
+            command.upgrade(_alembic_cfg(conn), _REV_CATEGORY_NATURE_ICON)
+
+        with eng.begin() as conn:
+            # No 3-level nesting created on upgrade
+            three_level = conn.execute(
+                text(
+                    "SELECT c.id FROM categories c "
+                    "JOIN categories p ON c.parent_id = p.id "
+                    "WHERE p.parent_id IS NOT NULL"
+                )
+            ).all()
+            assert three_level == []
+
+            # User A: system:investment_transfer archived; active Investments & Savings root exists
+            sys_a_arch = conn.execute(
+                text(
+                    "SELECT archived_at FROM categories "
+                    "WHERE user_id = :u AND name = 'system:investment_transfer'"
+                ),
+                {"u": uid_a},
+            ).scalar_one()
+            assert sys_a_arch is not None
+            inv_a = conn.execute(
+                text(
+                    "SELECT parent_id, archived_at, nature FROM categories "
+                    "WHERE user_id = :u AND name = 'Investments & Savings'"
+                ),
+                {"u": uid_a},
+            ).one()
+            assert (inv_a.parent_id, inv_a.archived_at, inv_a.nature) == (None, None, "excluded")
+
+            # User B's existing subcategory "Investments & Savings" stays depth-2 & excluded
+            inv_b = conn.execute(
+                text(
+                    "SELECT parent_id, nature FROM categories "
+                    "WHERE user_id = :u AND name = 'Investments & Savings'"
+                ),
+                {"u": uid_b},
+            ).one()
+            assert inv_b.parent_id is not None
+            assert inv_b.nature == "excluded"
+
+            # Add transaction referencing 0055-seeded "Gym & Fitness" ONLY via auto_category_id
+            gym_id = conn.execute(
+                text("SELECT id FROM categories WHERE user_id = :u AND name = 'Gym & Fitness'"),
+                {"u": uid_a},
+            ).scalar_one()
+            other_a = conn.execute(
+                text("SELECT id FROM categories WHERE user_id = :u AND name = 'Other'"),
+                {"u": uid_a},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO transactions "
+                    "(user_id, account_id, date, amount_paise, transaction_type, merchant_raw, "
+                    "merchant_normalized, category_id, auto_category_id, fingerprint, source, "
+                    "occurrence, confirmed_at) "
+                    "VALUES (:u, :a, '2026-05-02', -50000, 'spend', 'CULT FIT', 'cult fit', "
+                    ":other, :gym, :fp, 'import', 0, '2026-05-02 00:00:00')"
+                ),
+                {"u": uid_a, "a": acct_a, "other": other_a, "gym": gym_id, "fp": "g" * 64},
+            )
+
+            # User B creates a subcategory under promoted "Dividends & Interest" on 0055
+            div_b = conn.execute(
+                text(
+                    "SELECT id FROM categories "
+                    "WHERE user_id = :u AND name = 'Dividends & Interest' AND kind = 'income'"
+                ),
+                {"u": uid_b},
+            ).scalar_one()
+            conn.execute(
+                text(
+                    "INSERT INTO categories "
+                    "(user_id, parent_id, name, kind, is_seeded, color) "
+                    "VALUES (:u, :p, 'MF Dividends', 'income', 0, NULL)"
+                ),
+                {"u": uid_b, "p": div_b},
+            )
+            assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
+
+        with eng.begin() as conn:
+            command.downgrade(_alembic_cfg(conn), _down_revision_of(_REV_CATEGORY_NATURE_ICON))
+
+        with eng.connect() as conn:
+            # 1. Gym & Fitness was archived (not hard-deleted), keeping auto_category_id FK valid
+            assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
+            gym_row = conn.execute(
+                text("SELECT archived_at FROM categories WHERE id = :id"),
+                {"id": gym_id},
+            ).first()
+            assert gym_row is not None and gym_row.archived_at is not None
+
+            # 2. User A got active system:investment_transfer restored
+            sys_a_restored = conn.execute(
+                text(
+                    "SELECT archived_at FROM categories "
+                    "WHERE user_id = :u AND name = 'system:investment_transfer'"
+                ),
+                {"u": uid_a},
+            ).scalar_one()
+            assert sys_a_restored is None
+
+            # 3. User B stayed <= 2 levels deep (Dividends & Interest kept top-level)
+            three_level_down = conn.execute(
+                text(
+                    "SELECT c.id FROM categories c "
+                    "JOIN categories p ON c.parent_id = p.id "
+                    "WHERE p.parent_id IS NOT NULL"
+                )
+            ).all()
+            assert three_level_down == []
     finally:
         eng.dispose()
