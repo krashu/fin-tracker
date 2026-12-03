@@ -43,7 +43,7 @@ dev = [
     # between 0.0.x releases, so the ceiling is the next minor per §Maintenance posture
     # and uv.lock pins exact — upgrades are deliberate (`uv lock --upgrade`).
     # Floor is 0.0.101 matching the locked version (ADR-0005 rule 7).
-    "ty>=0.0.101,<0.1",
+    "ty>=0.0.114,<0.1",
     "pytest>=9.0.3,<10",
     "pytest-asyncio>=1.3.0,<2",
     "pytest-cov>=7.1.0,<8",
