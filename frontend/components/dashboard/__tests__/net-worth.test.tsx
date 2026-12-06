@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import userEvent from "@testing-library/user-event";
 
@@ -328,6 +328,61 @@ describe("NetWorthCard & CashflowWaterfallCard (frontend/components/dashboard)",
       expect(chartContainer).toBeInTheDocument();
       expect(chartContainer?.className).toContain("blur-sm");
       expect(chartContainer?.className).toContain("pointer-events-none");
+    });
+  });
+
+  describe("ReferenceLine milestone label privacy masking", () => {
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(280);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("renders milestone guide labels (e.g. ₹10L) when balance is visible", async () => {
+      server.use(
+        http.get("*/api/v1/net-worth/summary", () => HttpResponse.json(mockSummary)),
+        http.get("*/api/v1/net-worth/timeline", () =>
+          HttpResponse.json({
+            range: "1Y",
+            interval: "daily",
+            start_date: "2026-05-01",
+            end_date: "2026-06-01",
+            points: mockTimelinePoints,
+          }),
+        ),
+      );
+
+      renderWithProviders(<NetWorthCard />, { initialBalanceHidden: false });
+
+      expect(await screen.findByText("₹10L")).toBeInTheDocument();
+    });
+
+    it("omits/masks ReferenceLine milestone labels when hidden = true", async () => {
+      server.use(
+        http.get("*/api/v1/net-worth/summary", () => HttpResponse.json(mockSummary)),
+        http.get("*/api/v1/net-worth/timeline", () =>
+          HttpResponse.json({
+            range: "1Y",
+            interval: "daily",
+            start_date: "2026-05-01",
+            end_date: "2026-06-01",
+            points: mockTimelinePoints,
+          }),
+        ),
+      );
+
+      const { container } = renderWithProviders(<NetWorthCard />, {
+        initialBalanceHidden: true,
+      });
+
+      await waitFor(() => {
+        expect(container.querySelector(".recharts-surface")).toBeInTheDocument();
+      });
+      expect(screen.queryByText("₹10L")).not.toBeInTheDocument();
+      expect(screen.queryByText("₹25L")).not.toBeInTheDocument();
     });
   });
 });

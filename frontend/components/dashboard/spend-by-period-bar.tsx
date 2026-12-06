@@ -159,7 +159,7 @@ export function SpendByPeriodBar({
                   tickLine={false}
                   axisLine={false}
                   width={48}
-                  tickFormatter={(v: number) => compactINR(v)}
+                  tickFormatter={(v: number) => (hidden ? "••••" : compactINR(v))}
                   className="text-[10px]"
                 />
                 <ChartTooltip

@@ -597,12 +597,16 @@ export function NetWorthCard({
                   stroke="#94a3b8"
                   strokeDasharray="4 4"
                   strokeOpacity={0.6}
-                  label={{
-                    value: m.label,
-                    position: "insideTopRight",
-                    fill: "#64748b",
-                    fontSize: 10,
-                  }}
+                  label={
+                    hidden
+                      ? undefined
+                      : {
+                          value: m.label,
+                          position: "insideTopRight",
+                          fill: "#64748b",
+                          fontSize: 10,
+                        }
+                  }
                 />
               ))}
 

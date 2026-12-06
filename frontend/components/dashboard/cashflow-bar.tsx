@@ -116,7 +116,7 @@ export function CashflowBar({ tagActive = false, year }: { tagActive?: boolean; 
                 tickLine={false}
                 axisLine={false}
                 width={48}
-                tickFormatter={(v: number) => compactINR(v)}
+                tickFormatter={(v: number) => (hidden ? "••••" : compactINR(v))}
                 className="text-[10px]"
               />
               {/* Break-even baseline: obvious when the net line crosses below. */}

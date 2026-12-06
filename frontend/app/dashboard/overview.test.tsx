@@ -1,0 +1,125 @@
+import { http, HttpResponse } from "msw";
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { Overview } from "./overview";
+import { renderWithProviders, screen } from "@/tests/helpers/test-utils";
+import { mockCategories, mockTransactions } from "@/tests/mocks/handlers";
+import { server } from "@/tests/mocks/server";
+
+describe("Overview RecentActivity privacy masking", () => {
+  beforeEach(() => {
+    server.use(
+      http.get("*/api/v1/dashboards/available-years", () =>
+        HttpResponse.json({ years: [2026] }),
+      ),
+      http.get("*/api/v1/dashboards/overview", () =>
+        HttpResponse.json({
+          period: "2026",
+          net_worth_paise: 50000000,
+          portfolio_value_paise: 30000000,
+          fx_unavailable_count: 0,
+          income_paise: 20000000,
+          expense_paise: -700000,
+          net_paise: 19300000,
+          accounts: [
+            {
+              account_id: 1,
+              name: "HDFC Salary",
+              type: "bank",
+              currency: "INR",
+              balance_paise: 20000000,
+              spend_ytd_paise: null,
+              archived: false,
+            },
+          ],
+          gross_spend_paise: -700000,
+          fronted_peer_entries_paise: 0,
+          net_personal_spend_paise: -700000,
+          fronted_card_usage_paise: 0,
+          peer_receivables_paise: 0,
+          peer_payables_paise: 0,
+        }),
+      ),
+      http.get("*/api/v1/transactions", () => HttpResponse.json(mockTransactions)),
+      http.get("*/api/v1/holdings", () =>
+        HttpResponse.json({ holdings: [], total_current_value_inr_paise: 0 }),
+      ),
+      http.get("*/api/v1/categories", () => HttpResponse.json(mockCategories)),
+      http.get("*/api/v1/net-worth/summary", () =>
+        HttpResponse.json({
+          as_of: "2026-12-06",
+          net_worth_paise: 50000000,
+          assets_paise: 50000000,
+          liabilities_paise: 0,
+          delta_30d_paise: 0,
+          delta_30d_pct: 0,
+          delta_1y_paise: 0,
+          delta_1y_pct: 0,
+          breakdown: {
+            bank_cash_paise: 20000000,
+            indian_equity_paise: 30000000,
+            indian_mf_paise: 0,
+            us_equity_paise: 0,
+            debt_fd_paise: 0,
+            gold_paise: 0,
+            peer_receivables_paise: 0,
+            peer_payables_paise: 0,
+          },
+        }),
+      ),
+      http.get("*/api/v1/net-worth/timeline", () =>
+        HttpResponse.json({
+          range: "1Y",
+          interval: "monthly",
+          start_date: "2026-01-01",
+          end_date: "2026-12-06",
+          points: [],
+        }),
+      ),
+      http.get("*/api/v1/imports/pending", () => HttpResponse.json([])),
+      http.get("*/api/v1/dashboards/period-totals", () =>
+        HttpResponse.json({ expense_paise: -700000, income_paise: 20000000 }),
+      ),
+      http.get("*/api/v1/dashboards/spend-by-period", () =>
+        HttpResponse.json({
+          bucket: "week",
+          start: "2026-09-01",
+          end: "2026-12-06",
+          buckets: [
+            { period: "2026-W48", total_paise: -300000 },
+            { period: "2026-W49", total_paise: -400000 },
+          ],
+          label_id: null,
+        }),
+      ),
+      http.get("*/api/v1/friends/summary", () =>
+        HttpResponse.json({
+          total_receivable_paise: 0,
+          total_payable_paise: 0,
+          net_balance_paise: 0,
+          active_contacts_count: 0,
+        }),
+      ),
+    );
+  });
+
+  it("keeps \"14w velocity\" text label unblurred while <Sparkline> blurs when hidden = true", async () => {
+    renderWithProviders(<Overview />, { initialBalanceHidden: true });
+
+    const label = await screen.findByText("14w velocity");
+    const sparkline = screen.getByLabelText("Last 14 weeks of spending");
+
+    expect(label.closest('[class*="blur-"]')).toBeNull();
+    expect(sparkline.closest('[class*="blur-"]')).not.toBeNull();
+  });
+
+  it("does not blur \"14w velocity\" or <Sparkline> when hidden = false", async () => {
+    renderWithProviders(<Overview />, { initialBalanceHidden: false });
+
+    const label = await screen.findByText("14w velocity");
+    const sparkline = screen.getByLabelText("Last 14 weeks of spending");
+
+    expect(label.closest('[class*="blur-"]')).toBeNull();
+    expect(sparkline.closest('[class*="blur-"]')).toBeNull();
+  });
+});

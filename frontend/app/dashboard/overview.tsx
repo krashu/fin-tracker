@@ -375,19 +375,19 @@ function PortfolioCard({
   );
 }
 
-function Sparkline({ data }: { data: number[] }) {
+function Sparkline({ data, className }: { data: number[]; className?: string }) {
   const w = 72;
   const h = 22;
   const n = data.length;
   if (n === 0)
-    return <svg width={w} height={h} aria-label="Last 14 weeks of spending" />;
+    return <svg width={w} height={h} aria-label="Last 14 weeks of spending" className={className} />;
 
   const gap = 1;
   const barW = (w - gap * (n - 1)) / n;
   const max = Math.max(1, ...data);
 
   return (
-    <svg width={w} height={h} aria-label="Last 14 weeks of spending">
+    <svg width={w} height={h} aria-label="Last 14 weeks of spending" className={className}>
       {data.map((v, i) => {
         const bh = Math.max(2, (v / max) * (h - 2));
         const x = i * (barW + gap);
@@ -458,11 +458,14 @@ function RecentActivity({
         <Eyebrow as="h2">Recent activity & Cashflow</Eyebrow>
         <div className="flex items-center gap-3">
           <div
-            className={cn("hidden sm:flex items-center gap-1.5", hidden && "select-none blur-[3px]")}
+            className="hidden sm:flex items-center gap-1.5"
             title="14-week spending velocity"
           >
             <span className="text-[10px] text-muted-foreground/70">14w velocity</span>
-            <Sparkline data={sparkData} />
+            <Sparkline
+              data={sparkData}
+              className={cn(hidden && "select-none blur-[3px]") || undefined}
+            />
           </div>
           <Link
             href="/expenses"

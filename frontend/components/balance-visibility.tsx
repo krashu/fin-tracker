@@ -39,11 +39,15 @@ export function BalanceVisibilityProvider({
 }) {
   // Default hidden (see file docstring): the first paint must not leak real
   // amounts. The effect below resolves the persisted state on mount, unmasking
-  // for users who haven't opted into hiding.
+  // only when the user has explicitly opted into showing ("0").
   const [hidden, setHidden] = useState(true);
 
   useEffect(() => {
-    setHidden(window.localStorage.getItem(STORAGE_KEY) === "1");
+    try {
+      setHidden(window.localStorage.getItem(STORAGE_KEY) !== "0");
+    } catch {
+      // Keep hidden=true if localStorage is unavailable.
+    }
   }, []);
 
   const toggle = useCallback(() => {

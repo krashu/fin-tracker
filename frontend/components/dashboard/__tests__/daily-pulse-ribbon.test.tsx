@@ -127,4 +127,88 @@ describe("DailyPulseRibbon & MacroWealthDeck (frontend/components/dashboard)", (
       "/portfolio",
     );
   });
+
+  it("masks Working Capital account snippet balances via <Sensitive> when hidden = true", async () => {
+    server.use(
+      http.get("*/api/v1/net-worth/summary", () => HttpResponse.json(mockSummary)),
+      http.get("*/api/v1/imports/pending", () => HttpResponse.json([])),
+      http.get("*/api/v1/dashboards/period-totals", () =>
+        HttpResponse.json({
+          expense_paise: -6543200,
+          income_paise: 15000000,
+        }),
+      ),
+    );
+
+    renderWithProviders(<DailyPulseRibbon overview={mockOverview} />, {
+      initialBalanceHidden: true,
+    });
+
+    const wcHeading = await screen.findByText("Working Capital");
+    const wcTile = wcHeading.closest("div.rounded-lg") as HTMLElement;
+    expect(wcTile).toHaveTextContent("HDFC");
+    expect(wcTile).toHaveTextContent("Cash");
+    expect(wcTile).not.toHaveTextContent(/₹/);
+    expect(wcTile).not.toHaveTextContent("₹3.9L");
+    expect(wcTile).not.toHaveTextContent("₹38k");
+    expect(wcTile).not.toHaveTextContent("₹4,23,000.00");
+  });
+
+  it("sorts Working Capital account snippets by balance descending and displays top 2", async () => {
+    server.use(
+      http.get("*/api/v1/net-worth/summary", () => HttpResponse.json(mockSummary)),
+      http.get("*/api/v1/imports/pending", () => HttpResponse.json([])),
+      http.get("*/api/v1/dashboards/period-totals", () =>
+        HttpResponse.json({
+          expense_paise: -6543200,
+          income_paise: 15000000,
+        }),
+      ),
+    );
+
+    const unsortedOverview = {
+      ...mockOverview,
+      accounts: [
+        {
+          account_id: 2,
+          name: "Cash Wallet",
+          type: "cash" as const,
+          currency: "INR" as const,
+          balance_paise: 3800000, // ₹38k (smallest)
+          spend_ytd_paise: null,
+          archived: false,
+        },
+        {
+          account_id: 3,
+          name: "Axis Savings",
+          type: "bank" as const,
+          currency: "INR" as const,
+          balance_paise: 12000000, // ₹1.2L (second)
+          spend_ytd_paise: null,
+          archived: false,
+        },
+        {
+          account_id: 1,
+          name: "HDFC Salary",
+          type: "bank" as const,
+          currency: "INR" as const,
+          balance_paise: 38500000, // ₹3.9L (largest)
+          spend_ytd_paise: null,
+          archived: false,
+        },
+      ],
+    };
+
+    renderWithProviders(<DailyPulseRibbon overview={unsortedOverview} />, {
+      initialBalanceHidden: false,
+    });
+
+    const wcHeading = await screen.findByText("Working Capital");
+    const wcTile = wcHeading.closest("div.rounded-lg") as HTMLElement;
+    const text = wcTile.textContent ?? "";
+    expect(text).toContain("HDFC ₹3.9L");
+    expect(text).toContain("Axis ₹1.2L");
+    expect(text).not.toContain("Cash ₹38k");
+    expect(text.indexOf("HDFC ₹3.9L")).toBeLessThan(text.indexOf("Axis ₹1.2L"));
+  });
 });

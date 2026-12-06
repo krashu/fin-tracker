@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
+  BalanceVisibilityProvider,
   Sensitive,
   useBalanceHidden,
 } from "@/components/balance-visibility";
-import { act, renderWithProviders, screen } from "@/tests/helpers/test-utils";
+import { render, renderWithProviders, screen } from "@/tests/helpers/test-utils";
 
 function TestToggleComponent() {
   const { hidden, toggle } = useBalanceHidden();
@@ -17,6 +18,36 @@ function TestToggleComponent() {
 }
 
 describe("Sensitive & BalanceVisibilityProvider", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("defaults hidden = true when localStorage key \"balance-hidden\" is unset", () => {
+    window.localStorage.removeItem("balance-hidden");
+    render(
+      <BalanceVisibilityProvider>
+        <TestToggleComponent />
+      </BalanceVisibilityProvider>,
+    );
+
+    expect(screen.getByTestId("status")).toHaveTextContent("HIDDEN");
+    expect(screen.getByText("••••")).toBeInTheDocument();
+    expect(screen.queryByText("₹50,000.00")).not.toBeInTheDocument();
+  });
+
+  it("unmasks balances on mount when localStorage key \"balance-hidden\" is \"0\"", () => {
+    window.localStorage.setItem("balance-hidden", "0");
+    render(
+      <BalanceVisibilityProvider>
+        <TestToggleComponent />
+      </BalanceVisibilityProvider>,
+    );
+
+    expect(screen.getByTestId("status")).toHaveTextContent("VISIBLE");
+    expect(screen.getByText("₹50,000.00")).toBeInTheDocument();
+    expect(screen.queryByText("••••")).not.toBeInTheDocument();
+  });
+
   it("renders masked placeholder •••• by default for privacy", () => {
     renderWithProviders(<Sensitive>₹1,23,456.78</Sensitive>, {
       initialBalanceHidden: true,

@@ -10,6 +10,7 @@
  * 4. Action & Attention Hub (pending statement reviews, Khata receivables/payables, quick navigation)
  */
 
+import { Fragment } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 
@@ -86,11 +87,10 @@ export function DailyPulseRibbon({ overview, isLoading }: DailyPulseRibbonProps)
   );
   const runwayMonths = (liquidPaise / monthlyBurn).toFixed(1);
 
-  // Liquid accounts snippet (e.g. "HDFC ₹3.85L · Cash ₹11.6K")
-  const topLiquidSnippets = liquidAccounts
-    .slice(0, 2)
-    .map((a) => `${a.name.split(" ")[0]} ${compactINR(a.balance_paise)}`)
-    .join(" · ");
+  // Top 2 liquid accounts by balance descending (e.g. "HDFC ₹3.9L · Cash ₹38k")
+  const topLiquidAccounts = [...liquidAccounts]
+    .sort((a, b) => b.balance_paise - a.balance_paise)
+    .slice(0, 2);
 
   // Net worth values
   const netWorthPaise = summary?.net_worth_paise ?? overview?.net_worth_paise ?? 0;
@@ -182,7 +182,13 @@ export function DailyPulseRibbon({ overview, isLoading }: DailyPulseRibbonProps)
           </div>
           <div className="mt-1 text-[11px] text-muted-foreground">
             <span className="font-medium text-foreground">{runwayMonths} Mo</span> Runway
-            {topLiquidSnippets ? ` · ${topLiquidSnippets}` : ""}
+            {topLiquidAccounts.map((a) => (
+              <Fragment key={a.account_id}>
+                {" · "}
+                {a.name.split(" ")[0]}{" "}
+                <Sensitive>{compactINR(a.balance_paise)}</Sensitive>
+              </Fragment>
+            ))}
           </div>
         </div>
 
