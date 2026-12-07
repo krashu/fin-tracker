@@ -174,21 +174,14 @@ def _compute_investment_forward_sweep(
     return breakdown_by_date
 
 
-def compute_net_worth_timeline(
+def _compute_net_worth_daily_points(
     session: Session,
     *,
     user_id: UUID,
     range_str: TimelineRangeStr = "1Y",
     as_of: date | None = None,
-) -> NetWorthTimelineResponse:
-    """Compute the historical net worth timeline with asset-category breakdown and decimation.
-
-    Consolidates:
-    1. Liquid Cash & Bank Accounts (opening balances + confirmed non-CC txns)
-    2. Investment Portfolio (daily forward-sweep across asset categories)
-    3. Peer Debts (Khatabook ADR-0017 dynamic contact balances)
-    4. Credit Cards: Strictly excluded from net worth liability clamp.
-    """
+) -> tuple[date, date, list[NetWorthTimelinePoint]]:
+    """Compute un-decimated daily net worth timeline points up to ``as_of or clock.today()``."""
     end_date = as_of or clock.today()
 
     # 1. Determine start_date based on range_str
@@ -230,7 +223,14 @@ def compute_net_worth_timeline(
 
         earliest_peer = session.scalar(
             select(PeerEntry.date)
-            .where(PeerEntry.user_id == user_id)
+            .join(
+                PeerContact,
+                and_(
+                    PeerContact.id == PeerEntry.contact_id,
+                    PeerContact.user_id == PeerEntry.user_id,
+                ),
+            )
+            .where(PeerEntry.user_id == user_id, PeerContact.archived_at.is_(None))
             .order_by(PeerEntry.date.asc())
             .limit(1)
         )
@@ -363,6 +363,28 @@ def compute_net_worth_timeline(
         )
         curr_day += one_day
 
+    return start_date, end_date, daily_points
+
+
+def compute_net_worth_timeline(
+    session: Session,
+    *,
+    user_id: UUID,
+    range_str: TimelineRangeStr = "1Y",
+    as_of: date | None = None,
+) -> NetWorthTimelineResponse:
+    """Compute the historical net worth timeline with asset-category breakdown and decimation.
+
+    Consolidates:
+    1. Liquid Cash & Bank Accounts (opening balances + confirmed non-CC txns)
+    2. Investment Portfolio (daily forward-sweep across asset categories)
+    3. Peer Debts (Khatabook ADR-0017 dynamic contact balances)
+    4. Credit Cards: Strictly excluded from net worth liability clamp.
+    """
+    start_date, end_date, daily_points = _compute_net_worth_daily_points(
+        session, user_id=user_id, range_str=range_str, as_of=as_of
+    )
+
     # 6. Decimation interval determination
     total_days = (end_date - start_date).days
     interval: TimelineIntervalStr = "daily"
@@ -416,6 +438,78 @@ def compute_net_worth_timeline(
     )
 
 
+def _live_overview_point(
+    session: Session,
+    *,
+    user_id: UUID,
+    today: date,
+) -> NetWorthTimelinePoint:
+    """Compute today's headline net worth using exact Overview rules (no future date cutoff)."""
+    from app.services.holdings_service import compute_holdings
+    from app.services.peer_service import get_peer_summary
+
+    bank_cash_opening = sum(
+        session.scalars(
+            select(Account.opening_balance_paise).where(
+                Account.user_id == user_id,
+                Account.type.in_(("bank", "cash")),
+            )
+        ).all()
+    )
+    bank_cash_txns = int(
+        session.scalar(
+            select(func.coalesce(func.sum(Transaction.amount_paise), 0))
+            .join(Account, and_(Account.id == Transaction.account_id, Account.user_id == user_id))
+            .where(
+                Transaction.user_id == user_id,
+                Account.type.in_(("bank", "cash")),
+                Transaction.confirmed_at.is_not(None),
+            )
+        )
+        or 0
+    )
+    curr_bank_cash = int(bank_cash_opening) + bank_cash_txns
+
+    peer_summary = get_peer_summary(session, user_id=user_id)
+    peer_rec = peer_summary.total_receivable_paise
+    peer_pay = peer_summary.total_payable_paise
+
+    inv = _DailyInvestments()
+    for h in compute_holdings(session, user_id=user_id, as_of=today):
+        val = h.current_value_inr_paise or 0
+        cat = _map_asset_class_category(h.asset_class)
+        if cat == "indian_equity":
+            inv.indian_equity_paise += val
+        elif cat == "indian_mf":
+            inv.indian_mf_paise += val
+        elif cat == "us_equity":
+            inv.us_equity_paise += val
+        elif cat == "debt_fd":
+            inv.debt_fd_paise += val
+        elif cat == "gold":
+            inv.gold_paise += val
+
+    liquid_asset = max(0, curr_bank_cash)
+    liquid_liability = max(0, -curr_bank_cash)
+    assets = liquid_asset + inv.total_paise + peer_rec
+    liabilities = liquid_liability + peer_pay
+
+    return NetWorthTimelinePoint(
+        date=today,
+        net_worth_paise=assets - liabilities,
+        assets_paise=assets,
+        liabilities_paise=liabilities,
+        bank_cash_paise=curr_bank_cash,
+        indian_equity_paise=inv.indian_equity_paise,
+        indian_mf_paise=inv.indian_mf_paise,
+        us_equity_paise=inv.us_equity_paise,
+        debt_fd_paise=inv.debt_fd_paise,
+        gold_paise=inv.gold_paise,
+        peer_receivables_paise=peer_rec,
+        peer_payables_paise=peer_pay,
+    )
+
+
 def compute_net_worth_summary(
     session: Session,
     *,
@@ -425,17 +519,21 @@ def compute_net_worth_summary(
     """Compute headline scalar net worth, 30d/1y deltas, and asset vs liability breakdown."""
     today = as_of or clock.today()
 
-    # Timeline spanning 1 year and 30 days back to get today, 30d ago, and 1y ago closing points
-    timeline = compute_net_worth_timeline(
+    # Un-decimated daily sweep so 30d/1y delta lookups hit exact dates even on >1Y histories.
+    _, _, points = _compute_net_worth_daily_points(
         session,
         user_id=user_id,
         range_str="ALL",
         as_of=today,
     )
-    points = timeline.points
     points_by_date = {p.date: p for p in points}
 
-    today_pt = points_by_date.get(today) or (points[-1] if points else None)
+    if as_of is None:
+        today_pt: NetWorthTimelinePoint | None = _live_overview_point(
+            session, user_id=user_id, today=today
+        )
+    else:
+        today_pt = points_by_date.get(today) or (points[-1] if points else None)
 
     if today_pt is None:
         empty_breakdown = AssetCategoryBreakdown(
@@ -712,13 +810,14 @@ def compute_cashflow_waterfall(
             )
         )
 
-    # 4. Peer Net Lending / Repayments
+    # 4. Peer Net Lending / Repayments (standalone entries only; linked splits are in spend txns)
     gave_raw, got_raw = session.execute(
         select(
             func.sum(case((PeerEntry.direction == "you_gave", PeerEntry.amount_paise), else_=0)),
             func.sum(case((PeerEntry.direction == "you_got", PeerEntry.amount_paise), else_=0)),
         ).where(
             PeerEntry.user_id == user_id,
+            PeerEntry.transaction_id.is_(None),
             PeerEntry.date.between(start_date, end_date),
         )
     ).one()

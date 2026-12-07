@@ -6,6 +6,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
+import pytest
 from sqlalchemy.orm import Session
 
 from app.core import clock
@@ -600,3 +601,128 @@ def test_archived_peer_contact_is_left_out_like_the_friends_summary(
     summary = compute_net_worth_summary(session, user_id=user.id, as_of=date(2026, 6, 1))
 
     assert summary.breakdown.peer_receivables_paise == 100_000
+
+
+def test_waterfall_excludes_transaction_linked_peer_splits(session: Session, user: User) -> None:
+    """Bug 1: linked PeerEntry splits must not double-count against spend outflows."""
+    bank = _make_account(
+        session, user, name="HDFC Bank", account_type="bank", opening_balance_paise=100_000
+    )
+    food = Category(
+        user_id=user.id,
+        name="Food",
+        kind="spend",
+        nature="variable",
+        color="#2a78d6",
+        is_seeded=True,
+    )
+    friend = PeerContact(user_id=user.id, name="Aarav")
+    session.add_all([food, friend])
+    session.flush()
+
+    txn = _make_txn(
+        session,
+        user,
+        bank,
+        txn_date=date(2026, 4, 10),
+        amount_paise=-60_000,
+        txn_type="spend",
+        category_id=food.id,
+    )
+    session.add_all(
+        [
+            PeerEntry(
+                user_id=user.id,
+                contact_id=friend.id,
+                transaction_id=txn.id,
+                date=date(2026, 4, 10),
+                amount_paise=30_000,
+                direction="you_gave",
+            ),
+            PeerEntry(
+                user_id=user.id,
+                contact_id=friend.id,
+                transaction_id=None,
+                date=date(2026, 4, 15),
+                amount_paise=5_000,
+                direction="you_gave",
+            ),
+        ]
+    )
+    session.commit()
+
+    waterfall = compute_cashflow_waterfall(
+        session, user_id=user.id, year=2026, year_type="calendar"
+    )
+    assert waterfall.total_living_expenses_paise == -60_000
+    assert waterfall.peer_net_paise == -5_000
+
+
+def test_net_worth_summary_deltas_use_exact_undecimated_30d_and_1y_points(
+    session: Session,
+    user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug 4d: 30d and 1y deltas must look up exact un-decimated daily points."""
+    monkeypatch.setattr(clock, "today", lambda: date(2026, 12, 6))
+
+    bank = _make_account(session, user, name="HDFC Bank", account_type="bank")
+    income_cat = Category(
+        user_id=user.id, name="Salary", kind="income", color="#16a34a", is_seeded=True
+    )
+    session.add(income_cat)
+    session.flush()
+
+    for txn_date, amt in (
+        (date(2022, 1, 1), 100_000),  # >3Y span -> triggers monthly decimation in range=ALL
+        (date(2025, 12, 6), 1_000_000),  # exact 1y ago
+        (date(2026, 11, 6), 500_000),  # exact 30d ago
+        (date(2026, 12, 6), 200_000),  # today
+    ):
+        _make_txn(
+            session,
+            user,
+            bank,
+            txn_date=txn_date,
+            amount_paise=amt,
+            txn_type="income",
+            category_id=income_cat.id,
+        )
+    session.commit()
+
+    summary = compute_net_worth_summary(session, user_id=user.id)
+    assert summary.net_worth_paise == 1_800_000
+    assert summary.delta_30d_paise == 200_000
+    assert summary.delta_1y_paise == 700_000
+
+
+def test_net_worth_timeline_all_ignores_archived_peer_for_start_date(
+    session: Session, user: User
+) -> None:
+    """Bug 4a: range=ALL start_date must ignore PeerContact.archived_at IS NOT NULL entries."""
+    bank = _make_account(session, user, name="HDFC Bank", account_type="bank")
+    _make_txn(
+        session,
+        user,
+        bank,
+        txn_date=date(2026, 5, 15),
+        amount_paise=100_000,
+        txn_type="income",
+    )
+    archived = PeerContact(user_id=user.id, name="Old", archived_at=datetime(2026, 1, 1))
+    session.add(archived)
+    session.flush()
+    _make_peer_entry(
+        session,
+        user,
+        archived,
+        entry_date=date(2020, 1, 1),
+        amount_paise=50_000,
+        direction="you_gave",
+    )
+    session.commit()
+
+    timeline = compute_net_worth_timeline(
+        session, user_id=user.id, range_str="ALL", as_of=date(2026, 6, 1)
+    )
+    assert timeline.start_date == date(2026, 5, 15)

@@ -59,6 +59,7 @@ const mockAllHoldings: HoldingRead[] = [
     price_as_of: "2026-05-01",
     pricing_mode: "market",
     supports_price_feed: true,
+    account_id: null,
   },
   {
     instrument_id: 2,
@@ -82,6 +83,7 @@ const mockAllHoldings: HoldingRead[] = [
     price_as_of: "2026-05-01",
     pricing_mode: "market",
     supports_price_feed: true,
+    account_id: null,
   },
 ];
 

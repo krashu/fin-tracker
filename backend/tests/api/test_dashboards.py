@@ -6336,7 +6336,8 @@ def test_excluded_spend_and_income_natures_isolated_across_dashboards(
     ov_after_peer = client.get("/api/v1/dashboards/overview?month=2026-05").json()
     assert ov_after_peer["gross_spend_paise"] == 100_000
     assert ov_after_peer["fronted_peer_entries_paise"] == 0
-    assert ov_after_peer["net_personal_spend_paise"] == 100_000
+    assert ov_after_peer["net_personal_spend_paise"] == 95_000
+    assert ov_after_peer["fronted_card_usage_paise"] == 0
 
 
 def test_overview_cadence_aware_baselines_smooth_annual_fixed_spend(
@@ -6420,3 +6421,117 @@ def test_overview_cadence_aware_baselines_smooth_annual_fixed_spend(
     assert ov["trailing_12m_avg_paise"] == 450_000
     # monthly_baseline_paise = 2,400,000 / 12 + 3,000,000 / 3 = 1,200,000
     assert ov["monthly_baseline_paise"] == 1_200_000
+
+
+def test_overview_net_personal_spend_nets_refunds_cashback_and_excludes_fronted_card(
+    client: TestClient,
+    session: Session,
+    seeded_user: User,
+    seeded_categories: list[Category],
+    axis_account: Account,
+) -> None:
+    """Bug 2: net_personal_spend_paise nets living refunds; card usage honors exclusions."""
+    food_cat = next(c for c in seeded_categories if c.name == "Food")
+    cashback_cat = Category(
+        user_id=seeded_user.id,
+        name=CASHBACK_CATEGORY_NAME,
+        kind="spend",
+        nature="variable",
+        color="#10b981",
+    )
+    excluded_cat = Category(
+        user_id=seeded_user.id,
+        name="Excluded Tax",
+        kind="spend",
+        nature="excluded",
+        color="#4f46e5",
+    )
+    friend = PeerContact(user_id=seeded_user.id, name="Priya")
+    session.add_all([cashback_cat, excluded_cat, friend])
+    session.flush()
+
+    dinner = _make_txn(
+        user_id=seeded_user.id,
+        account_id=axis_account.id,
+        txn_date=date(2026, 5, 5),
+        amount_paise=-100_000,
+        fingerprint="fp-ov-fix-1",
+        transaction_type="spend",
+        category_id=food_cat.id,
+        merchant_raw="Dinner",
+    )
+    refund = _make_txn(
+        user_id=seeded_user.id,
+        account_id=axis_account.id,
+        txn_date=date(2026, 5, 6),
+        amount_paise=15_000,
+        fingerprint="fp-ov-fix-2",
+        transaction_type="spend",
+        category_id=food_cat.id,
+        merchant_raw="Dinner partial refund",
+    )
+    cashback = _make_txn(
+        user_id=seeded_user.id,
+        account_id=axis_account.id,
+        txn_date=date(2026, 5, 6),
+        amount_paise=5_000,
+        fingerprint="fp-ov-fix-cb",
+        transaction_type="spend",
+        category_id=cashback_cat.id,
+        merchant_raw="Card Cashback",
+    )
+    split_purchase = _make_txn(
+        user_id=seeded_user.id,
+        account_id=axis_account.id,
+        txn_date=date(2026, 5, 7),
+        amount_paise=-40_000,
+        fingerprint="fp-ov-fix-3",
+        transaction_type="spend",
+        category_id=food_cat.id,
+        merchant_raw="Shared snacks",
+    )
+    excl_purchase = _make_txn(
+        user_id=seeded_user.id,
+        account_id=axis_account.id,
+        txn_date=date(2026, 5, 8),
+        amount_paise=-50_000,
+        fingerprint="fp-ov-fix-4",
+        transaction_type="spend",
+        category_id=excluded_cat.id,
+        merchant_raw="Excluded fronted tax",
+    )
+    session.add_all([dinner, refund, cashback, split_purchase, excl_purchase])
+    session.flush()
+
+    session.add_all(
+        [
+            PeerEntry(
+                user_id=seeded_user.id,
+                contact_id=friend.id,
+                transaction_id=split_purchase.id,
+                date=date(2026, 5, 7),
+                amount_paise=25_000,
+                direction="you_gave",
+            ),
+            PeerEntry(
+                user_id=seeded_user.id,
+                contact_id=friend.id,
+                transaction_id=excl_purchase.id,
+                date=date(2026, 5, 8),
+                amount_paise=50_000,
+                direction="you_gave",
+            ),
+        ]
+    )
+    session.commit()
+
+    resp = client.get("/api/v1/dashboards/overview?month=2026-05")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    # Living spend = |-100_000 + 15_000 + 5_000 - 40_000| = 120_000; fronted = 25_000 -> 95_000
+    assert data["gross_spend_paise"] == 140_000
+    assert data["expense_paise"] == -120_000
+    assert data["fronted_peer_entries_paise"] == 25_000
+    assert data["net_personal_spend_paise"] == 95_000
+    assert data["fronted_card_usage_paise"] == 25_000

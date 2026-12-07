@@ -615,6 +615,12 @@ export const handlers = [
       fronted_peer_entries_paise: 300000,
       net_personal_spend_paise: 400000,
       fronted_card_usage_paise: 500000,
+      peer_receivables_paise: 0,
+      peer_payables_paise: 0,
+      excluded_income_paise: 0,
+      excluded_spend_paise: 0,
+      trailing_12m_avg_paise: 400000,
+      monthly_baseline_paise: 400000,
     });
   }),
 

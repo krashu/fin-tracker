@@ -44,6 +44,9 @@ describe("DailyPulseRibbon & MacroWealthDeck (frontend/components/dashboard)", (
         currency: "INR" as const,
         balance_paise: 38500000,
         spend_ytd_paise: null,
+        gross_spend_ytd_paise: null,
+        refund_ytd_paise: null,
+        cashback_ytd_paise: null,
         archived: false,
       },
       {
@@ -53,15 +56,22 @@ describe("DailyPulseRibbon & MacroWealthDeck (frontend/components/dashboard)", (
         currency: "INR" as const,
         balance_paise: 3800000,
         spend_ytd_paise: null,
+        gross_spend_ytd_paise: null,
+        refund_ytd_paise: null,
+        cashback_ytd_paise: null,
         archived: false,
       },
     ],
-    gross_spend_paise: -6543200,
+    gross_spend_paise: 6543200,
     fronted_peer_entries_paise: 0,
-    net_personal_spend_paise: -6543200,
+    net_personal_spend_paise: 6543200,
     fronted_card_usage_paise: 0,
     peer_receivables_paise: 450000,
     peer_payables_paise: 200000,
+    excluded_income_paise: 0,
+    excluded_spend_paise: 0,
+    trailing_12m_avg_paise: 6000000,
+    monthly_baseline_paise: 6200000,
   };
 
   it("renders all 4 glanceable tiles in DailyPulseRibbon", async () => {
@@ -176,6 +186,9 @@ describe("DailyPulseRibbon & MacroWealthDeck (frontend/components/dashboard)", (
           currency: "INR" as const,
           balance_paise: 3800000, // ₹38k (smallest)
           spend_ytd_paise: null,
+          gross_spend_ytd_paise: null,
+          refund_ytd_paise: null,
+          cashback_ytd_paise: null,
           archived: false,
         },
         {
@@ -185,6 +198,9 @@ describe("DailyPulseRibbon & MacroWealthDeck (frontend/components/dashboard)", (
           currency: "INR" as const,
           balance_paise: 12000000, // ₹1.2L (second)
           spend_ytd_paise: null,
+          gross_spend_ytd_paise: null,
+          refund_ytd_paise: null,
+          cashback_ytd_paise: null,
           archived: false,
         },
         {
@@ -194,6 +210,9 @@ describe("DailyPulseRibbon & MacroWealthDeck (frontend/components/dashboard)", (
           currency: "INR" as const,
           balance_paise: 38500000, // ₹3.9L (largest)
           spend_ytd_paise: null,
+          gross_spend_ytd_paise: null,
+          refund_ytd_paise: null,
+          cashback_ytd_paise: null,
           archived: false,
         },
       ],

@@ -1233,7 +1233,7 @@ def overview(
     if excl_pred is not None:
         fronted_peer_stmt = fronted_peer_stmt.where(excl_pred)
     fronted_peer_entries_paise = int(session.scalar(fronted_peer_stmt) or 0)
-    net_personal_spend_paise = max(0, gross_spend_paise - fronted_peer_entries_paise)
+    net_personal_spend_paise = max(0, -expense_paise - fronted_peer_entries_paise)
 
     # Monthly Fronted Card Usage (ADR-0017 Rule 7):
     # Sum of all credit card debits linked to peer_entries (direction = 'you_gave') in the period.
@@ -1263,6 +1263,8 @@ def overview(
         )
     )
     fronted_card_stmt = confirmed_only(fronted_card_stmt)
+    if excl_pred is not None:
+        fronted_card_stmt = fronted_card_stmt.where(excl_pred)
     fronted_card_usage_paise = int(session.scalar(fronted_card_stmt) or 0)
 
     peer_summary = get_peer_summary(session, user_id=user_id)

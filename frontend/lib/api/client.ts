@@ -1556,8 +1556,8 @@ export type PeriodTotalsResponse = {
   income_paise: number;
   expense_paise: number;
   net_paise: number;
-  excluded_income_paise?: number;
-  excluded_spend_paise?: number;
+  excluded_income_paise: number;
+  excluded_spend_paise: number;
 };
 
 export function listPeriodTotals(params: {
@@ -1614,9 +1614,9 @@ export type AccountBalanceRow = {
   currency: AccountRead["currency"];
   balance_paise: number;
   spend_ytd_paise: number | null;
-  gross_spend_ytd_paise?: number | null;
-  refund_ytd_paise?: number | null;
-  cashback_ytd_paise?: number | null;
+  gross_spend_ytd_paise: number | null;
+  refund_ytd_paise: number | null;
+  cashback_ytd_paise: number | null;
   archived: boolean;
 };
 
@@ -1646,12 +1646,12 @@ export type OverviewResponse = {
   fronted_peer_entries_paise: number;
   net_personal_spend_paise: number;
   fronted_card_usage_paise: number;
-  peer_receivables_paise?: number;
-  peer_payables_paise?: number;
-  excluded_income_paise?: number;
-  excluded_spend_paise?: number;
-  trailing_12m_avg_paise?: number;
-  monthly_baseline_paise?: number;
+  peer_receivables_paise: number;
+  peer_payables_paise: number;
+  excluded_income_paise: number;
+  excluded_spend_paise: number;
+  trailing_12m_avg_paise: number;
+  monthly_baseline_paise: number;
 };
 
 export function getOverview(params: {
@@ -1789,6 +1789,7 @@ export type InvestmentTransactionCreate = {
 export type ReinvestmentCreate = {
   date: string;
   instrument_id: number;
+  account_id?: number | null;
   amount_native_paise: number;
   units: string;
   price_per_unit_native: string;
@@ -1841,6 +1842,7 @@ export type HoldingRead = {
   /** Whether this holding's asset class supports an automated price feed source (AMFI or
    * Yahoo quote). When false, the price sync skips it and the user is the price source. */
   supports_price_feed: boolean;
+  account_id: number | null;
 };
 
 export type HoldingsResponse = { holdings: HoldingRead[] };
@@ -1968,10 +1970,10 @@ export type AssetClassAllocation = {
 export type HoldingXirr = {
   instrument_id: number;
   xirr: number | null;
-  rate?: number | null;
-  return_type?: "xirr" | "hpr" | null;
-  hpr?: number | null;
-  duration_days?: number | null;
+  rate: number | null;
+  return_type: "xirr" | "hpr" | null;
+  hpr: number | null;
+  duration_days: number | null;
 };
 
 /** Response of `GET /portfolio/summary` (PRD §F8 view 6). value / invested /
@@ -2480,9 +2482,9 @@ export interface CashflowWaterfallResponse {
   start_date: string;
   end_date: string;
   gross_income_paise: number;
-  excluded_income_paise?: number;
+  excluded_income_paise: number;
   total_living_expenses_paise: number;
-  excluded_spend_paise?: number;
+  excluded_spend_paise: number;
   expense_categories: WaterfallCategoryItem[];
   peer_net_paise: number;
   investment_transfers_paise: number;

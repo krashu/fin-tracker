@@ -541,8 +541,8 @@ class OverviewResponse(BaseModel):
       transfers (ADR-0017 Rule 7).
     * ``fronted_peer_entries_paise`` — sum of ``peer_entries`` (``direction == 'you_gave'``)
       linked to confirmed spend transactions in the period.
-    * ``net_personal_spend_paise`` — ``gross_spend_paise - fronted_peer_entries_paise``.
-      Isolates personal spend from fronted debt.
+    * ``net_personal_spend_paise`` — ``max(0, -expense_paise - fronted_peer_entries_paise)``.
+      Isolates personal spend (net of living refunds/cashback) from fronted debt.
     * ``fronted_card_usage_paise`` — monthly sum of credit card debits linked to
       ``peer_entries`` (``direction == 'you_gave'``) for the active user (ADR-0017 Rule 7).
     """

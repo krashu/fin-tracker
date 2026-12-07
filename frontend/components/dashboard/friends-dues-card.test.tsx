@@ -33,6 +33,12 @@ describe("FriendsDuesCard (components/dashboard/friends-dues-card.tsx)", () => {
           fronted_peer_entries_paise: 0,
           net_personal_spend_paise: 800000,
           fronted_card_usage_paise: 0,
+          peer_receivables_paise: 0,
+          peer_payables_paise: 0,
+          excluded_income_paise: 0,
+          excluded_spend_paise: 0,
+          trailing_12m_avg_paise: 800000,
+          monthly_baseline_paise: 800000,
         }}
       />,
     );

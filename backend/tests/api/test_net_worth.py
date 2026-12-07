@@ -316,3 +316,101 @@ def test_net_worth_rejects_implausible_as_of(
     iterations and then overflowed ``date``; year 1 overflowed on the 1-year lookback."""
     resp = client.get(path, params={"as_of": as_of})
     assert resp.status_code == 422, resp.text
+
+
+def test_net_worth_summary_parity_with_overview(
+    client: TestClient,
+    session: Session,
+    seeded_user: User,
+    seeded_categories: list[Category],
+    bank_account: Account,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug 4a/4b/4c: summary matches overview on archived peers, future txns, and zero NAV."""
+    from datetime import datetime
+    from decimal import Decimal
+
+    from app.models import Instrument, InvestmentAccount, InvestmentTransaction
+
+    monkeypatch.setattr(clock, "today", lambda: date(2026, 12, 6))
+    income_cat = next(c for c in seeded_categories if c.kind == "income")
+
+    active_peer = PeerContact(user_id=seeded_user.id, name="Rohan")
+    archived_peer = PeerContact(
+        user_id=seeded_user.id,
+        name="ArchivedFriend",
+        archived_at=datetime(2026, 12, 2, 10, 0),
+    )
+    inv_acc = InvestmentAccount(
+        user_id=seeded_user.id,
+        name="Coin MF",
+        account_type="mf_folio",
+        provider="zerodha",
+        external_account_ref="COIN-NW-1",
+        currency="INR",
+    )
+    zero_nav_inst = Instrument(
+        user_id=seeded_user.id,
+        symbol="ZERONAV",
+        name="Zero NAV Fund",
+        asset_class="indian_mf",
+        currency="INR",
+        exchange="MFCentral",
+        pricing_mode="manual",
+        current_nav=Decimal("0"),
+        nav_updated_at=datetime(2026, 12, 5, 0, 0),
+    )
+    session.add_all([active_peer, archived_peer, inv_acc, zero_nav_inst])
+    session.flush()
+
+    session.add_all(
+        [
+            PeerEntry(
+                user_id=seeded_user.id,
+                contact_id=active_peer.id,
+                date=date(2026, 12, 1),
+                amount_paise=20_000,
+                direction="you_gave",
+            ),
+            PeerEntry(
+                user_id=seeded_user.id,
+                contact_id=archived_peer.id,
+                date=date(2026, 12, 1),
+                amount_paise=50_000,
+                direction="you_gave",
+            ),
+            InvestmentTransaction(
+                user_id=seeded_user.id,
+                account_id=inv_acc.id,
+                instrument_id=zero_nav_inst.id,
+                transaction_type="buy",
+                date=date(2026, 12, 4),
+                units=Decimal("10"),
+                amount_native_paise=40_000,
+                fees_native_paise=0,
+                fx_rate_to_inr=Decimal("1"),
+            ),
+        ]
+    )
+    _make_txn(
+        session,
+        seeded_user,
+        bank_account,
+        30_000,
+        date(2026, 12, 10),  # future-dated but confirmed
+        txn_type="income",
+        category_id=income_cat.id,
+    )
+    session.commit()
+
+    ov_resp = client.get("/api/v1/dashboards/overview?month=2026-12")
+    nw_resp = client.get("/api/v1/net-worth/summary")
+    assert ov_resp.status_code == 200
+    assert nw_resp.status_code == 200
+
+    ov = ov_resp.json()
+    nw = nw_resp.json()
+    assert nw["breakdown"]["bank_cash_paise"] == 30_000
+    assert nw["breakdown"]["peer_receivables_paise"] == 20_000
+    assert nw["breakdown"]["indian_mf_paise"] == 0
+    assert nw["net_worth_paise"] == ov["net_worth_paise"] == 50_000
