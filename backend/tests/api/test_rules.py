@@ -1687,8 +1687,8 @@ def test_patch_alias_clears_is_seeded(
     client: TestClient, seeded_user: User, session: Session
 ) -> None:
     """A user edit makes the row user data. Leaving ``is_seeded`` set would keep
-    the "dictionary" badge on it and expose it to migration 0032's
-    ``DELETE FROM merchant_alias WHERE is_seeded = TRUE``."""
+    the "dictionary" badge on it and expose it to any migration that rewrites or
+    deletes seed rows by ``is_seeded``."""
     alias = MerchantAlias(
         user_id=seeded_user.id, pattern="swiggy", canonical="swiggy", is_seeded=True
     )

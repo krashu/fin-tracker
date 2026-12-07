@@ -36,7 +36,7 @@ def test_empty_summary(client: TestClient, seeded_user: User) -> None:
         "hpr": None,
         "duration_days": None,
         "holdings_count": 0,
-        "null_nav_count": 0,
+        "trade_priced_count": 0,
         "fx_unavailable_count": 0,
         "allocations": [],
         "holding_xirr": [],
@@ -70,7 +70,7 @@ def test_summary_wire_shape_after_buy(
     assert body["unrealized_pnl_paise"] == 50_000
     assert all(isinstance(body[k], int) for k in ("current_value_paise", "holdings_count"))
     assert body["holdings_count"] == 1
-    assert body["null_nav_count"] == 0
+    assert body["trade_priced_count"] == 0
 
     # xirr is a JSON number or null.
     assert body["xirr"] is None or isinstance(body["xirr"], (int, float))
@@ -95,10 +95,10 @@ def test_summary_as_of_comes_from_the_app_clock(
     local date.
 
     Proven through the FX read: the only cached USD→INR rate is dated on the *pinned*
-    clock's date, and ``rate_on`` is ``date <= as_of``. If the route still read
+    clock's date, and ``PriceBook`` reads the newest rate ``<= as_of``. If the route still read
     ``date.today()`` the as_of would be the real local date, the 2031 rate would fall
-    outside the predicate, and the priced USD holding would drop out as FX-unavailable —
-    so this fails loudly rather than only near midnight on a positive-offset host.
+    outside the predicate, and the book would convert at the trade's stamped 80 instead of
+    83 — so this fails loudly rather than only near midnight on a positive-offset host.
 
     This is the only test that observes the route's clock at all: the staleness/as_of
     behaviour is otherwise unit-tested by passing ``as_of`` in explicitly, which cannot
@@ -114,6 +114,7 @@ def test_summary_as_of_comes_from_the_app_clock(
         currency="USD",
         exchange="NYSE",
         current_nav=Decimal("150"),
+        nav_updated_at=datetime(2031, 5, 1),  # a manual valuation counts from its own date
     )
     session.add(usd)
     session.flush()

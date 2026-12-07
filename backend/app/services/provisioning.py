@@ -10,9 +10,8 @@ This is the **runtime source of truth** for that default set, and since
 taxonomy*, not a flat list: ``_DEFAULT_SPEND_TAXONOMY`` and
 ``_DEFAULT_INCOME_TAXONOMY``, each root carrying its hex and **every subcategory
 carrying ``color=None``** so it inherits the parent's hue (PRD §F5). Each kind has
-a root fallback "Other" (ADR-0012 rule 8). Migrations ``0034_seed_category_taxonomy``
-and ``0039_fallback_roots_and_cashback_spend`` bring an existing user to the same
-shape, and
+a root fallback "Other" (ADR-0012 rule 8). The baseline migration seeds the v1 user
+with the same shape, and
 ``tests/test_migration_parity.py::test_provisioning_matches_migration_seed``
 polices the two staying in agreement — including colour, which no other test
 pins. Migrations stay frozen snapshots and never import this module; only
@@ -22,9 +21,9 @@ sandbox) call it.
 Also the runtime source of truth for the seed *merchant* dictionary (merchant-
 alias arc, Phase A5 — research §13.6): ~96 seed ``(pattern, canonical,
 category)`` rows written at ``hit_count=0`` / ``is_seeded=True`` (decision 4),
-so a first import starts partially pre-tagged instead of at 0%. Migration
-``0032_seed_merchant_dictionary`` duplicates the same literal tuple as a frozen
-snapshot for existing-user backfill — see that module's docstring and
+so a first import starts partially pre-tagged instead of at 0%. The baseline
+migration duplicates the same literal tuple as a frozen snapshot for the v1 user — see
+its docstring and
 ``tests/test_migration_parity.py::test_merchant_dictionary_matches_migration_seed``,
 which polices the two staying in agreement.
 """
@@ -325,6 +324,16 @@ _MERCHANT_DICTIONARY: tuple[tuple[str, str, str], ...] = (
     ("zerodha", "zerodha", "Stocks & ETFs"),
     ("groww", "groww", "Mutual Funds & SIPs"),
     ("kuvera", "kuvera", "Mutual Funds & SIPs"),
+    ("upstox", "upstox", "Stocks & ETFs"),
+    ("angel one", "angel one", "Stocks & ETFs"),
+    ("angel broking", "angel one", "Stocks & ETFs"),
+    ("iccl", "iccl", "Mutual Funds & SIPs"),
+    ("indian clearing", "iccl", "Mutual Funds & SIPs"),
+    # Every fund house's debit ("HDFC MUTUAL FUND", "UTI Mutual Fund") folds onto one "mutual
+    # fund" merchant on purpose: SIPs share one category, so one memory is enough. The cost is
+    # that labels and "apply to past rows" are shared across fund houses too; a longer alias
+    # for one fund house splits it back out.
+    ("mutual fund", "mutual fund", "Mutual Funds & SIPs"),
     ("hdfc ergo", "hdfc ergo", "Health & Term Life"),
     ("lic", "lic", "Health & Term Life"),
     ("acko", "acko", "Motor & Asset Insurance"),

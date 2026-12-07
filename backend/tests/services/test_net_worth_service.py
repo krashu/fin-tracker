@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
@@ -11,20 +12,26 @@ from app.core import clock
 from app.models import (
     Account,
     Category,
+    FxRateQuote,
+    Instrument,
+    InvestmentTransaction,
     PeerContact,
     PeerEntry,
-    PortfolioDailySnapshot,
     Transaction,
     User,
 )
 from app.services.category_service import (
     get_or_create_investment_transfer_category,
 )
+from app.services.investment_account_service import get_or_create_default_investment_account
+from app.services.market_pricing import PricePoint, ensure_instrument, upsert_prices
 from app.services.net_worth_service import (
+    _compute_investment_forward_sweep,
     compute_cashflow_waterfall,
     compute_net_worth_summary,
     compute_net_worth_timeline,
 )
+from app.services.portfolio_analytics_service import get_or_compute_portfolio_timeseries
 
 
 def _make_account(
@@ -201,30 +208,106 @@ def test_peer_debt_net_receivables_and_payables(session: Session, user: User) ->
     assert summary.net_worth_paise == 560_000
 
 
-def test_investment_snapshots_rolled_up_into_net_worth(session: Session, user: User) -> None:
-    """Investment forward-sweep valuation snapshots persist and roll up into net worth."""
-    today = date(2026, 6, 1)
-    _make_account(session, user, name="HDFC", account_type="bank", opening_balance_paise=300_000)
-
-    # Persist daily snapshot for investments
-    snap = PortfolioDailySnapshot(
+def _hold(
+    session: Session,
+    user: User,
+    *,
+    symbol: str,
+    asset_class: str,
+    exchange: str,
+    currency: str,
+    buy_day: date,
+    units: str,
+    amount_native_paise: int,
+    fx: str = "1",
+    closes: dict[date, int] | None = None,
+) -> Instrument:
+    """One instrument with a buy and, optionally, stored closes (micros) under its price key."""
+    acct = get_or_create_default_investment_account(session, user_id=user.id)
+    inst = Instrument(
         user_id=user.id,
-        scope_type="all",
-        scope_id=0,
-        snapshot_date=today,
-        portfolio_value_paise=1_000_000,  # ₹10,000
-        invested_capital_paise=800_000,
-        net_cashflow_paise=0,
-        twr_index_micros=1_000_000,
+        symbol=symbol,
+        name=symbol,
+        asset_class=asset_class,
+        currency=currency,
+        exchange=exchange,
     )
-    session.add(snap)
+    session.add(inst)
     session.flush()
+    session.add(
+        InvestmentTransaction(
+            user_id=user.id,
+            account_id=acct.id,
+            instrument_id=inst.id,
+            date=buy_day,
+            transaction_type="buy",
+            units=Decimal(units),
+            price_per_unit_native=None,
+            amount_native_paise=amount_native_paise,
+            fees_native_paise=0,
+            fx_rate_to_inr=Decimal(fx),
+        )
+    )
+    if closes:
+        market = ensure_instrument(session, f"{exchange}:{symbol}")
+        upsert_prices(session, market.id, [PricePoint(d, m) for d, m in closes.items()])
+    session.flush()
+    return inst
 
-    summary = compute_net_worth_summary(session, user_id=user.id, as_of=today)
-    # Bank 300,000 + Investment 1,000,000 = 1,300,000 paise
-    assert summary.net_worth_paise == 1_300_000
-    assert summary.assets_paise == 1_300_000
-    assert summary.liabilities_paise == 0
+
+def test_net_worth_today_equals_portfolio_last_point(session: Session, user: User) -> None:
+    """ADR-0022 rule 7: the investments in today's net worth and the last point of the portfolio
+    series agree to 1 paisa for each position, here for a share and a USD position."""
+    today = date(2026, 6, 1)
+    buy = date(2026, 5, 28)
+    for day, rate in ((buy, "83.5"), (today, "84.25")):
+        session.add(
+            FxRateQuote(
+                date=day, from_currency="USD", to_currency="INR", rate=Decimal(rate), source="t"
+            )
+        )
+    _hold(
+        session,
+        user,
+        symbol="INFY",
+        asset_class="indian_equity",
+        exchange="NSE",
+        currency="INR",
+        buy_day=buy,
+        units="7",
+        amount_native_paise=70_000,
+        closes={buy: 100_0000, today: 1234_5678},
+    )
+    _hold(
+        session,
+        user,
+        symbol="AAPL",
+        asset_class="us_equity",
+        exchange="NASDAQ",
+        currency="USD",
+        buy_day=buy,
+        units="3",
+        amount_native_paise=60_000,
+        fx="83.5",
+        closes={buy: 200_0000, today: 213_3333},
+    )
+
+    timeline = compute_net_worth_timeline(session, user_id=user.id, range_str="1M", as_of=today)
+    today_point = timeline.points[-1]
+    investments = (
+        today_point.indian_equity_paise
+        + today_point.indian_mf_paise
+        + today_point.us_equity_paise
+        + today_point.debt_fd_paise
+        + today_point.gold_paise
+    )
+    series = get_or_compute_portfolio_timeseries(
+        session, user_id=user.id, to_date=today, benchmark_key=None
+    )
+
+    assert today_point.date == today
+    assert investments > 0
+    assert abs(investments - series.points[-1].portfolio_value_paise) <= 2  # 1 paisa x 2 positions
 
 
 def test_multi_year_timeline_decimation_preserves_end_of_period_closing(
@@ -451,3 +534,69 @@ def test_cashflow_waterfall_keeps_same_named_active_and_archived_roots_separate(
     assert len(wf.expense_categories) == 2
     by_id = {c.category_id: c.amount_paise for c in wf.expense_categories}
     assert by_id == {active_travel.id: -250_000, archived_travel.id: -150_000}
+
+
+def test_forward_sweep_values_each_day_at_that_days_trade_price(
+    session: Session, user: User
+) -> None:
+    """Without market prices the sweep falls back to the last trade price *as of each day*.
+    It used to take the final trade price for the whole history (look-ahead)."""
+    acct = get_or_create_default_investment_account(session, user_id=user.id)
+    inst = Instrument(
+        user_id=user.id,
+        symbol="INFY",
+        name="Infosys",
+        asset_class="indian_equity",
+        currency="INR",
+        exchange="NSE",
+    )
+    session.add(inst)
+    session.flush()
+    for on, units, amount_paise in (
+        (date(2020, 1, 1), "10", 100_000),  # 10 units at Rs 100
+        (date(2024, 1, 1), "10", 300_000),  # 10 more at Rs 300
+    ):
+        session.add(
+            InvestmentTransaction(
+                user_id=user.id,
+                account_id=acct.id,
+                instrument_id=inst.id,
+                date=on,
+                transaction_type="buy",
+                units=Decimal(units),
+                price_per_unit_native=Decimal(amount_paise) / 100 / Decimal(units),
+                amount_native_paise=amount_paise,
+                fees_native_paise=0,
+                fx_rate_to_inr=Decimal("1"),
+            )
+        )
+    session.flush()
+
+    breakdown = _compute_investment_forward_sweep(session, user.id, date(2024, 6, 1))
+
+    assert breakdown[date(2021, 6, 1)].indian_equity_paise == 100_000  # 10 x Rs 100
+    assert breakdown[date(2024, 6, 1)].indian_equity_paise == 600_000  # 20 x Rs 300 (last trade)
+
+
+def test_archived_peer_contact_is_left_out_like_the_friends_summary(
+    session: Session, user: User
+) -> None:
+    """ADR-0017 rule 9: an archived contact is hidden. ``get_peer_summary`` and the dashboard
+    already skip it; net worth counted its balance, so the three screens disagreed."""
+    live = PeerContact(user_id=user.id, name="Alice")
+    archived = PeerContact(user_id=user.id, name="Bob", archived_at=datetime(2026, 5, 20))
+    session.add_all([live, archived])
+    session.flush()
+    for contact in (live, archived):
+        _make_peer_entry(
+            session,
+            user,
+            contact,
+            entry_date=date(2026, 5, 10),
+            amount_paise=100_000,
+            direction="you_gave",
+        )
+
+    summary = compute_net_worth_summary(session, user_id=user.id, as_of=date(2026, 6, 1))
+
+    assert summary.breakdown.peer_receivables_paise == 100_000

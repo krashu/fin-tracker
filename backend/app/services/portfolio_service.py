@@ -6,18 +6,18 @@ Builds the ``/portfolio/summary`` payload from the FIFO holdings read-model
 
 Scope caveats (current-portfolio):
 
-- Only **NAV-bearing current holdings** count. Instruments with no NAV, and any
-  fully-exited instrument (``net_units == 0``), are absent from
-  :func:`compute_holdings` output and therefore from every figure here. XIRR is
-  thus "the return on what I still hold and can price", not a lifetime realized
+- Only **current holdings PriceBook can value** count, a position at its trade price
+  included (ADR-0022 rule 4). A position with no price at all, and any fully-exited
+  instrument (``net_units == 0``), is absent from the valued set and therefore from every
+  figure here. XIRR is thus "the return on what I still hold and can price", not a lifetime realized
   return — a fully-sold-but-still-priced fund cannot leak its cashflows into the
   portfolio-wide number because it is never in the sourced set.
 - **All money is INR.** Cashflows are converted per-row at each transaction's
   ``fx_rate_to_inr`` (historical clock); the current-value terminals come from the
   INR-converted holdings rollup (as-of clock). An INR row carries rate 1, so an
   all-INR portfolio is byte-identical to the pre-FX behaviour.
-- A USD holding with no cached FX rate is excluded from both the rollup and the
-  cashflows (it can't be priced in INR), and surfaced via ``fx_unavailable_count`` —
+- A holding PriceBook could not value (no price, or a USD price with no FX rate) is left
+  out of both the rollup and the cashflows, and surfaced via ``fx_unavailable_count`` —
   never silently dropped.
 - A dividend *reinvestment* is a linked ``dividend`` + ``buy`` pair, not a separate
   enum member (``POST /investment-transactions/reinvestment``; the ``pair_id`` contract
@@ -47,7 +47,6 @@ from app.models import InvestmentTransaction
 from app.models.instrument import AssetClassStr
 from app.schemas import AssetClassAllocation, HoldingXirr, PortfolioSummary
 from app.services.fx_math import to_inr_paise
-from app.services.fx_service import rate_on
 from app.services.holdings_service import Holding, compute_holdings, summarize_holdings
 
 logger = get_logger(__name__)
@@ -72,36 +71,37 @@ class ReturnResult:
 
 def compute_portfolio_summary(session: Session, *, user_id: UUID, as_of: date) -> PortfolioSummary:
     """Roll up tiles + allocations + XIRR for ``user_id``, valued at ``as_of`` — INR."""
-    summary, _ = compute_portfolio_summary_and_flows(session, user_id=user_id, as_of=as_of)
+    summary, _, _ = compute_portfolio_summary_and_flows(session, user_id=user_id, as_of=as_of)
     return summary
 
 
 def compute_portfolio_summary_and_flows(
     session: Session, *, user_id: UUID, as_of: date
-) -> tuple[PortfolioSummary, dict[int, list[tuple[date, int]]]]:
-    """Roll up tiles + allocations + XIRR for ``user_id``; return summary and sourced flows.
+) -> tuple[PortfolioSummary, dict[int, list[tuple[date, int]]], int | None]:
+    """Roll up tiles + allocations + XIRR for ``user_id``; return summary, flows and valuation age.
+
+    The third item is the oldest valuation age in days over the valued holdings: the max of
+    ``Holding.nav_staleness_days``, which is ``None`` for a trade price. ``None`` when no
+    holding has an age.
 
     ``as_of`` dates the terminal (current-value) cashflow of every XIRR; the route
-    passes ``clock.today()`` (the IST business date). NAV-bearing =
+    passes ``clock.today()`` (the IST business date). Valued =
     ``current_value_inr_paise is not None``.
-    The USD→INR rate is resolved at ``as_of`` (``rate_on``, carry-forward) so a
-    backfill/test values a past portfolio at that date's rate, not today's — which is why
-    this keeps ``rate_on`` where ``/holdings`` and the overview tile use ``latest_rate``:
-    those are "now" views with no as-of date, this one honours whatever date it is given.
+    Positions are valued by ``PriceBook`` on ``as_of`` (price and USD→INR rate), so a
+    backfill/test values a past portfolio at that date's prices, not today's.
     """
-    usd_inr = rate_on(session, on=as_of)
-    holdings = compute_holdings(session, user_id=user_id, usd_inr_rate=usd_inr)
+    holdings = compute_holdings(session, user_id=user_id, as_of=as_of)
     rollup = summarize_holdings(holdings)
 
-    # NAV-bearing holdings, INR current value narrowed to int (null-NAV / FX-unavailable /
-    # exited cases never reach here — see module docstring).
+    # Valued holdings, INR current value narrowed to int (unvalued / exited cases never
+    # reach here — see module docstring).
     priced: list[tuple[Holding, int]] = []
     for h in holdings:
         value = h.current_value_inr_paise
         if value is not None:
             priced.append((h, value))
 
-    # Asset-class allocation: NAV-bearing current value grouped by class, one row
+    # Asset-class allocation: valued current value grouped by class, one row
     # per class, deterministically ordered. Keyed by the raw enum value (not a label).
     by_class: dict[AssetClassStr, int] = defaultdict(int)
     for h, value in priced:
@@ -110,7 +110,7 @@ def compute_portfolio_summary_and_flows(
         AssetClassAllocation(asset_class=ac, value_paise=v) for ac, v in sorted(by_class.items())
     ]
 
-    # XIRR — re-fold investment_transactions for the NAV-bearing instruments only.
+    # XIRR — re-fold investment_transactions for the valued instruments only.
     holding_xirr: list[HoldingXirr]
     portfolio_ret: ReturnResult | None
     cashflows: dict[int, list[tuple[date, int]]]
@@ -159,12 +159,13 @@ def compute_portfolio_summary_and_flows(
         hpr=portfolio_ret.hpr if portfolio_ret is not None else None,
         duration_days=portfolio_ret.duration_days if portfolio_ret is not None else None,
         holdings_count=rollup.holdings_count,
-        null_nav_count=rollup.null_nav_count,
+        trade_priced_count=rollup.trade_priced_count,
         fx_unavailable_count=rollup.fx_unavailable_count,
         allocations=allocations,
         holding_xirr=holding_xirr,
     )
-    return summary, cashflows
+    ages = [h.nav_staleness_days for h, _ in priced if h.nav_staleness_days is not None]
+    return summary, cashflows, max(ages) if ages else None
 
 
 def _source_portfolio_cashflows(

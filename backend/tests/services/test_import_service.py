@@ -40,6 +40,7 @@ from app.services.import_service import (
 )
 from app.services.merchant import normalize_merchant
 from app.services.provisioning import (
+    _MERCHANT_DICTIONARY,
     provision_default_categories,
     provision_seed_merchant_dictionary,
 )
@@ -730,6 +731,63 @@ def test_cashback_credit_lands_in_the_cashback_category(
     purchase = rows["SWIGGY BLR"]
     assert purchase.category_id == spend_ids["Dining Out & Delivery"]
     assert purchase.auto_category_id == spend_ids["Dining Out & Delivery"]
+
+
+def test_fee_charge_lands_in_fees_whatever_seed_its_narration_hits(
+    session: Session,
+    seeded: tuple[User, Account],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-0011 rule 14: a debit naming an AMC or DP charge stages in spend "Bank & Card Fees"
+    whatever merchant rule its narration also hits, so no seed, however long, can carry a
+    broker's fee out of spending. Every seed pattern is tried with every fee spelling. The
+    prefill is a keyword default, so ``auto_category_id`` stays NULL. ``AMC`` alone is a fund
+    house on a SIP debit, not a fee, and a plain broker debit still auto-tags as an
+    investment."""
+    user, account = seeded
+    provision_default_categories(session, user.id)
+    session.flush()
+    provision_seed_merchant_dictionary(session, user.id)
+    session.commit()
+    spend_ids = {
+        c.name: c.id
+        for c in session.scalars(
+            select(Category).where(Category.user_id == user.id, Category.kind == "spend")
+        )
+    }
+    fee_narrations = [
+        f"{pattern.upper()} {spelling}"
+        for pattern, _, _ in _MERCHANT_DICTIONARY
+        for spelling in ("AMC CHARGES", "AMC CHGS", "DP CHARGES", "DP CHGS")
+    ]
+    controls = ["NEFT/ZERODHA BROKING LTD", "ACH D- HDFC AMC LTD SIP"]
+
+    monkeypatch.setitem(
+        import_service.PARSERS,
+        ("axis", "credit_card"),
+        _stub_parser_with(
+            [
+                RawTransaction(
+                    date=date(2026, 3, 9),
+                    amount_paise=-35400,
+                    merchant_raw=narration,
+                    txn_type="purchase",
+                )
+                for narration in [*fee_narrations, *controls]
+            ]
+        ),
+    )
+    import_statement(
+        user_id=user.id, account_id=account.id, file_bytes=b"file", password=None, session=session
+    )
+    session.commit()
+
+    rows = {t.merchant_raw: t for t in session.scalars(select(Transaction))}
+    fees = spend_ids["Bank & Card Fees"]
+    assert {n for n in fee_narrations if rows[n].category_id != fees} == set()
+    assert {n for n in fee_narrations if rows[n].auto_category_id is not None} == set()
+    assert rows["NEFT/ZERODHA BROKING LTD"].category_id == spend_ids["Stocks & ETFs"]
+    assert rows["ACH D- HDFC AMC LTD SIP"].category_id != fees
 
 
 def test_fingerprint_is_byte_identical_with_full_alias_table_loaded(
@@ -1457,7 +1515,7 @@ def test_reupload_after_an_edit_into_a_deleted_rows_fingerprint_does_not_collide
     assert sorted(t.occurrence for t in persisted) == [0, 1]
 
 
-# ---------- Balance reconciliation (PRD §F1/§F4a, migration 0030) ----------
+# ---------- Balance reconciliation (PRD §F1/§F4a) ----------
 
 
 def _stub_parser_with_summary(rows: list[RawTransaction], summary: StatementSummary) -> type:

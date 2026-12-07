@@ -31,9 +31,6 @@ positive `spend` row in a spend-kind "Cashback" category. It nets spending down,
    the Cashback category, and `refund` is the other positive `spend` rows. `spend_ytd = gross + refund +
    cashback`. The wire names stay. — *Enforced by*: service ·
    *Locked by*: `tests/api/test_dashboards.py::test_overview_cashback_ytd_is_spend_side`
-5. **Existing data moves once**: a migration retypes `income` rows in the old income-kind Cashback
-   category to positive `spend` in the new spend-kind one, and archives the old category (ADR-0012). —
-   *Enforced by*: migration · *Locked by*: `tests/test_migration_parity.py::test_cashback_rows_move_to_spend`
 
 ## Out of bounds
 
@@ -68,3 +65,5 @@ being reduced, so they are income.
 
 - 2026-11-15 — Accepted from the India-context review. Supersedes ADR-0009's cashback-as-income rule;
   referral and sign-up bonuses stay income.
+- 2026-12-07 — Removed rule 5 (existing cashback rows move once to spend). The move ran in the old
+  migration chain, which the `0001_baseline` revision replaced, so no data is left to move.

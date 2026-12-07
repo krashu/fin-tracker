@@ -140,7 +140,9 @@ recomputes the hash.
     database. Every later change, NFKC included, follows rules 18–21. —
     *Enforced by*: procedure · *Locked by*: none (no such migration yet)
 19. **The migration inlines the hash and never imports `app.*`**, through one bidirectional helper that
-    `upgrade()` and `downgrade()` both call (see `0025_fingerprint_separator_and_occurrence`). —
+    `upgrade()` and `downgrade()` both call (see the deleted revision
+    `backend/alembic/versions/0025_fingerprint_separator_and_occurrence.py`, in history:
+    `git log -1 --diff-filter=D -- <path>` names the commit that deleted it). —
     *Enforced by*: tooling (ruff) · *Locked by*: ruff `TID251` banned-api on `app` in
     `backend/alembic/versions/ruff.toml`, run by pre-commit
 20. **Key collapse merges, never updates**: sum `hit_count`, take the max `last_used_at`, OR `pinned`,
@@ -148,7 +150,7 @@ recomputes the hash.
     *Enforced by*: procedure · *Locked by*: none
 21. **A recompute is reversible only if the old formula is computable from stored columns**; otherwise
     its docstring says one-way, and a conditional downgrade fails loudly. — *Enforced by*: migration ·
-    *Locked by*: `tests/test_migration_parity.py::test_0025_downgrade_restores_the_old_key_and_is_reversible`
+    *Locked by*: none (no recompute migration since the baseline)
 
 ## Out of bounds
 

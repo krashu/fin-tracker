@@ -21,7 +21,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Instrument, InvestmentAccount, InvestmentTransaction, User
+from app.core import clock
+from app.models import FxRateQuote, Instrument, InvestmentAccount, InvestmentTransaction, User
 from app.models.instrument import AssetClassStr
 from app.models.investment_transaction import InvestmentTxnTypeStr
 from app.services.holdings_service import (
@@ -29,12 +30,13 @@ from app.services.holdings_service import (
     Holding,
     _apply,
     compute_holdings,
-    max_staleness_days,
     summarize_holdings,
 )
-from app.services.nav_snapshot_service import as_valuation_stamp
 
 _D = date(2026, 6, 1)
+# A hand-set ``current_nav`` is a manual valuation only from its own date (ADR-0022 rule 4), so a
+# test that wants one dates it here, before every valuation day the tests ask for.
+_NAV_ON = datetime(2026, 1, 1)
 
 
 def _default_account_id(session: Session, user_id: UUID) -> int:
@@ -73,7 +75,9 @@ def _instrument(
         currency=currency,
         exchange=exchange,
         current_nav=current_nav,
-        nav_updated_at=nav_updated_at,
+        nav_updated_at=nav_updated_at
+        if nav_updated_at is not None or current_nav is None
+        else _NAV_ON,
     )
     session.add(inst)
     session.flush()
@@ -110,6 +114,15 @@ def _txn(
     session.add(txn)
     session.flush()
     return txn
+
+
+def _usd_rate(session: Session, rate: str, on: date = date(2026, 1, 1)) -> None:
+    session.add(
+        FxRateQuote(
+            date=on, from_currency="USD", to_currency="INR", rate=Decimal(rate), source="test"
+        )
+    )
+    session.flush()
 
 
 def _usd_instrument(session: Session, user_id: UUID, **kw: object) -> Instrument:
@@ -240,16 +253,21 @@ def test_dividend_does_not_change_the_holding(session: Session, user: User) -> N
     assert h.invested_native_paise == 100_000
 
 
-def test_nav_none_yields_null_value_and_pnl(session: Session, user: User) -> None:
+def test_no_nav_is_valued_at_its_trade_price(session: Session, user: User) -> None:
+    # ADR-0022 rule 4: no close and no manual valuation, so the last trade prices it.
     inst = _instrument(session, user.id, current_nav=None)
     _txn(session, user.id, inst.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
 
-    (h,) = compute_holdings(session, user_id=user.id)
+    (h,) = compute_holdings(session, user_id=user.id, as_of=date(2026, 6, 20))
     assert h.net_units == Decimal("10")
     assert h.invested_native_paise == 100_000
-    assert h.current_nav is None
-    assert h.current_value_native_paise is None
-    assert h.unrealized_pnl_native_paise is None
+    assert h.current_nav == Decimal("100")  # ₹1000 / 10 units
+    assert h.current_value_native_paise == 100_000
+    assert h.unrealized_pnl_native_paise == 0
+    assert h.current_value_inr_paise == 100_000
+    assert (h.price_source, h.price_as_of, h.price_inr) == ("trade", _D, Decimal("100"))
+    assert h.nav_staleness_days is None  # a trade price has no age to warn about
+    assert h.pricing_mode == inst.pricing_mode
 
 
 def test_oversell_clamps_without_crashing(session: Session, user: User) -> None:
@@ -534,35 +552,35 @@ def test_summarize_empty_is_all_zero(session: Session, user: User) -> None:
     assert rollup.invested_paise == 0
     assert rollup.unrealized_pnl_paise == 0
     assert rollup.holdings_count == 0
-    assert rollup.null_nav_count == 0
+    assert rollup.trade_priced_count == 0
 
 
-def test_summarize_sums_nav_bearing_and_counts_null_nav(session: Session, user: User) -> None:
+def test_summarize_counts_trade_priced_inside_the_totals(session: Session, user: User) -> None:
     # NAV-bearing: buy 10 @ ₹1000, NAV 150 → value 150_000, invested 100_000, pnl +50_000.
     priced = _instrument(session, user.id, symbol="AAA", current_nav=Decimal("150"))
     _txn(session, user.id, priced.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
-    # Null-NAV: held but unpriced → excluded from the sums, counted separately.
+    # No NAV: valued at its trade price (₹1200 a unit, so 60_000), inside the sums and counted.
     unpriced = _instrument(session, user.id, symbol="BBB", current_nav=None)
     _txn(session, user.id, unpriced.id, txn_type="buy", units=Decimal("5"), amount_paise=60_000)
 
     rollup = summarize_holdings(compute_holdings(session, user_id=user.id))
-    assert rollup.current_value_paise == 150_000  # only the priced holding
-    assert rollup.invested_paise == 100_000  # null-NAV's 60_000 excluded
+    assert rollup.current_value_paise == 150_000 + 60_000
+    assert rollup.invested_paise == 100_000 + 60_000
     assert rollup.unrealized_pnl_paise == 50_000
-    assert rollup.holdings_count == 1  # NAV-bearing only
-    assert rollup.null_nav_count == 1
+    assert rollup.holdings_count == 2
+    assert rollup.trade_priced_count == 1  # one total rests on a trade price
 
 
-def test_summarize_all_null_nav_is_zero_value_with_count(session: Session, user: User) -> None:
+def test_summarize_all_trade_priced_is_at_cost_with_count(session: Session, user: User) -> None:
     inst = _instrument(session, user.id, current_nav=None)
     _txn(session, user.id, inst.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
 
     rollup = summarize_holdings(compute_holdings(session, user_id=user.id))
-    assert rollup.current_value_paise == 0
-    assert rollup.invested_paise == 0
+    assert rollup.current_value_paise == 100_000  # at cost: its trade price
+    assert rollup.invested_paise == 100_000
     assert rollup.unrealized_pnl_paise == 0
-    assert rollup.holdings_count == 0
-    assert rollup.null_nav_count == 1
+    assert rollup.holdings_count == 1
+    assert rollup.trade_priced_count == 1
 
 
 # --------------------------------------------------------------------------- #
@@ -570,11 +588,12 @@ def test_summarize_all_null_nav_is_zero_value_with_count(session: Session, user:
 # --------------------------------------------------------------------------- #
 def test_inr_holding_inr_fields_equal_native(session: Session, user: User) -> None:
     # The backward-compat no-op: for an INR holding every *_inr_paise == its *_native_paise,
-    # regardless of any usd_inr_rate passed (currency-gated to rate 1).
+    # regardless of any USD rate in fx_rates (an INR price has rate exactly 1).
     inst = _instrument(session, user.id, current_nav=Decimal("150"))
     _txn(session, user.id, inst.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
+    _usd_rate(session, "83")
 
-    [h] = compute_holdings(session, user_id=user.id, usd_inr_rate=Decimal("83"))
+    [h] = compute_holdings(session, user_id=user.id)
     assert h.invested_inr_paise == h.invested_native_paise == 100_000
     assert h.current_value_inr_paise == h.current_value_native_paise == 150_000
     assert h.unrealized_pnl_inr_paise == h.unrealized_pnl_native_paise == 50_000
@@ -594,7 +613,9 @@ def test_usd_holding_converts_at_historical_and_as_of_rates(session: Session, us
         fx_rate=Decimal("80"),  # $1000 @ ₹80
     )
 
-    [h] = compute_holdings(session, user_id=user.id, usd_inr_rate=Decimal("85"))
+    _usd_rate(session, "85")
+
+    [h] = compute_holdings(session, user_id=user.id)
     assert h.invested_native_paise == 100_000  # $1000 in cents
     assert h.current_value_native_paise == 200_000  # 10 * $200 in cents
     assert h.invested_inr_paise == 100_000 * 80  # historical rate
@@ -635,7 +656,9 @@ def test_mixed_rate_fifo_invested_is_per_lot_historical(session: Session, user: 
         price=Decimal("220"),
     )  # FIFO consumes 5 from lot1
 
-    [h] = compute_holdings(session, user_id=user.id, usd_inr_rate=Decimal("85"))
+    _usd_rate(session, "85")
+
+    [h] = compute_holdings(session, user_id=user.id)
     # Surviving: lot1 5u/$500 @ 80, lot2 10u/$1200 @ 84.
     assert h.net_units == Decimal("15")
     assert h.invested_native_paise == 50_000 + 120_000
@@ -644,9 +667,11 @@ def test_mixed_rate_fifo_invested_is_per_lot_historical(session: Session, user: 
     assert h.invested_inr_paise != (50_000 + 120_000) * 85
 
 
-def test_usd_holding_no_rate_is_fx_unavailable(session: Session, user: User) -> None:
-    # A priced USD holding with no cached FX rate (usd_inr_rate=None) yields no INR value and
-    # is tallied in fx_unavailable_count — distinct from a genuinely-unpriced (null_nav) holding.
+def test_usd_holding_without_fx_rates_converts_at_its_stamped_rate(
+    session: Session, user: User
+) -> None:
+    # ADR-0022 rule 5: with no fx_rates row at all the book falls back to the rate stamped on
+    # the trade, so the holding is valued, not FX-unavailable and never 1:1.
     inst = _usd_instrument(session, user.id, current_nav=Decimal("200"))
     _txn(
         session,
@@ -658,15 +683,64 @@ def test_usd_holding_no_rate_is_fx_unavailable(session: Session, user: User) -> 
         fx_rate=Decimal("80"),
     )
 
-    [h] = compute_holdings(session, user_id=user.id, usd_inr_rate=None)
-    assert h.current_value_native_paise == 200_000  # priced natively
-    assert h.current_value_inr_paise is None  # but not convertible to INR
+    [h] = compute_holdings(session, user_id=user.id)
+    assert h.current_value_native_paise == 200_000
+    assert h.current_value_inr_paise == 200_000 * 80
+    assert h.price_inr == Decimal(200) * 80
+    assert h.fx_pnl_inr_paise == 0
+
+    rollup = summarize_holdings([h])
+    assert rollup.fx_unavailable_count == 0
+    assert rollup.holdings_count == 1
+    assert rollup.current_value_paise == 200_000 * 80
+
+
+def test_usd_holding_converts_at_the_fx_rates_rate_for_the_day(
+    session: Session, user: User
+) -> None:
+    # The rate is read from fx_rates for the valuation day (carried forward), not passed in
+    # and not the trade's stamped 70 (ADR-0022 rule 5).
+    inst = _usd_instrument(session, user.id, current_nav=Decimal("200"))
+    _txn(
+        session,
+        user.id,
+        inst.id,
+        txn_type="buy",
+        units=Decimal("10"),
+        amount_paise=100_000,
+        fx_rate=Decimal("70"),
+    )
+    _usd_rate(session, "80", on=date(2026, 6, 1))
+    _usd_rate(session, "90", on=date(2026, 6, 15))
+
+    (early,) = compute_holdings(session, user_id=user.id, as_of=date(2026, 6, 10))
+    (late,) = compute_holdings(session, user_id=user.id, as_of=date(2026, 6, 20))
+
+    assert early.current_value_inr_paise == 200_000 * 80
+    assert early.fx_pnl_inr_paise == 100_000 * 80 - 100_000 * 70
+    assert late.current_value_inr_paise == 200_000 * 90
+    assert late.fx_pnl_inr_paise == 100_000 * 90 - 100_000 * 70
+    assert late.price_inr == Decimal(200) * 90
+
+
+def test_holding_the_book_cannot_value_is_fx_unavailable(session: Session, user: User) -> None:
+    # Free units and no price anywhere: the book returns no value, so the holding stays out
+    # of the totals and is tallied in fx_unavailable_count. It is not a trade-priced holding.
+    inst = _usd_instrument(session, user.id)
+    _txn(session, user.id, inst.id, txn_type="bonus", units=Decimal("10"))
+
+    [h] = compute_holdings(session, user_id=user.id)
+    assert h.current_nav is None
+    assert h.price_source is None
+    assert h.price_inr is None
+    assert h.current_value_native_paise is None
+    assert h.current_value_inr_paise is None
     assert h.unrealized_pnl_inr_paise is None
 
     rollup = summarize_holdings([h])
     assert rollup.fx_unavailable_count == 1
-    assert rollup.null_nav_count == 0
-    assert rollup.holdings_count == 0  # excluded from the NAV-bearing rollup
+    assert rollup.trade_priced_count == 0
+    assert rollup.holdings_count == 0  # excluded from the valued rollup
     assert rollup.current_value_paise == 0
 
 
@@ -685,9 +759,9 @@ def test_summarize_mixed_currency_rolls_up_to_inr(session: Session, user: User) 
         fx_rate=Decimal("80"),
     )
 
-    rollup = summarize_holdings(
-        compute_holdings(session, user_id=user.id, usd_inr_rate=Decimal("85"))
-    )
+    _usd_rate(session, "85")
+
+    rollup = summarize_holdings(compute_holdings(session, user_id=user.id))
     assert rollup.holdings_count == 2
     assert rollup.fx_unavailable_count == 0
     # INR 150_000 + USD (200_000 cents × 85) INR paise.
@@ -750,25 +824,6 @@ def test_apply_unit_effect_matches_unit_sign(
 # ---------- per-row valuation age -------------------------------------------
 
 
-def test_max_staleness_days_over_a_mixed_population(user: User) -> None:
-    """The shared fold, unit-tested on the shape both portfolio numbers pass it.
-
-    ``None`` stamps are skipped rather than counted as age 0 — an unpriced holding is not
-    a *fresh* one — and an all-``None`` population is ``None``, not 0, so "nothing to
-    report" never renders as "everything is current".
-    """
-    as_of = date(2026, 6, 20)
-    stamps = [
-        as_valuation_stamp(as_of - timedelta(days=3)),
-        None,
-        as_valuation_stamp(as_of - timedelta(days=91)),
-        as_valuation_stamp(as_of),
-    ]
-    assert max_staleness_days(stamps, as_of=as_of) == 91
-    assert max_staleness_days([], as_of=as_of) is None
-    assert max_staleness_days([None, None], as_of=as_of) is None
-
-
 def test_holding_carries_its_valuation_age(session: Session, user: User) -> None:
     """The /holdings surface: how old is the price behind this row's current value.
 
@@ -782,7 +837,7 @@ def test_holding_carries_its_valuation_age(session: Session, user: User) -> None
         session,
         user.id,
         current_nav=Decimal("150"),
-        nav_updated_at=as_valuation_stamp(as_of - timedelta(days=91)),
+        nav_updated_at=clock.as_valuation_stamp(as_of - timedelta(days=91)),
     )
     _txn(session, user.id, inst.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
 
@@ -794,17 +849,17 @@ def test_valuation_age_is_none_without_an_as_of_or_a_nav(session: Session, user:
     """Two independent ``None`` paths, both deliberate.
 
     No ``as_of`` (the default) keeps every pre-existing caller and test byte-identical —
-    the same contract ``usd_inr_rate`` already established — and a caller with no
+    the same contract the old rate argument established — and a caller with no
     meaningful "today" should not get an age measured against a date it did not pick. No
-    NAV means there is no valuation to be stale: the row already reports ``current_value``
-    as ``None``, and an age of 0 there would read as "priced, and current".
+    NAV means the position is priced at its last trade, which has no valuation to be stale:
+    an age of 0 there would read as "priced, and current".
     """
     as_of = date(2026, 6, 20)
     priced = _instrument(
         session,
         user.id,
         current_nav=Decimal("150"),
-        nav_updated_at=as_valuation_stamp(as_of - timedelta(days=5)),
+        nav_updated_at=clock.as_valuation_stamp(as_of - timedelta(days=5)),
     )
     unpriced = _instrument(session, user.id, symbol="INF002", current_nav=None)
     for iid in (priced.id, unpriced.id):
@@ -900,7 +955,9 @@ def test_usd_holding_single_lot_waterfall_balances_exactly(session: Session, use
         fx_rate=Decimal("80"),
     )
 
-    (h,) = compute_holdings(session, user_id=user.id, usd_inr_rate=Decimal("85"))
+    _usd_rate(session, "85")
+
+    (h,) = compute_holdings(session, user_id=user.id)
     assert h.invested_inr_paise == 8_000_000
     assert h.current_value_inr_paise == 10_200_000
     assert h.unrealized_pnl_inr_paise == 2_200_000
@@ -941,7 +998,9 @@ def test_usd_holding_multi_lot_different_fx_rates(session: Session, user: User) 
         fx_rate=Decimal("82"),
     )
 
-    (h,) = compute_holdings(session, user_id=user.id, usd_inr_rate=Decimal("85"))
+    _usd_rate(session, "85")
+
+    (h,) = compute_holdings(session, user_id=user.id)
     assert h.net_units == Decimal("10")
     assert h.invested_inr_paise == 8_920_000
     assert h.current_value_inr_paise == 12_750_000
@@ -965,7 +1024,9 @@ def test_usd_holding_opposing_price_and_fx_moves(session: Session, user: User) -
         fx_rate=Decimal("75"),
     )
 
-    (h,) = compute_holdings(session, user_id=user.id, usd_inr_rate=Decimal("90"))
+    _usd_rate(session, "90")
+
+    (h,) = compute_holdings(session, user_id=user.id)
     assert h.invested_inr_paise == 7_500_000
     assert h.current_value_inr_paise == 8_100_000
     assert h.unrealized_pnl_inr_paise == 600_000
@@ -1007,16 +1068,14 @@ def test_bonus_shares_zero_cost_basis_waterfall(session: Session, user: User) ->
     assert h.price_pnl_inr_paise + h.fx_pnl_inr_paise == h.unrealized_pnl_inr_paise
 
 
-def test_unpriced_and_missing_fx_rate_waterfall_is_none(session: Session, user: User) -> None:
-    """Priceless or FX-missing holdings have None components."""
-    usd = _usd_instrument(session, user.id, current_nav=Decimal("100"))
-    _txn(session, user.id, usd.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
-    unpriced = _instrument(session, user.id, symbol="UNPRICED", current_nav=None)
-    _txn(session, user.id, unpriced.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
+def test_unvalued_holding_waterfall_is_none(session: Session, user: User) -> None:
+    """A holding the book cannot value has no P&L components, in either currency."""
+    usd = _usd_instrument(session, user.id)
+    _txn(session, user.id, usd.id, txn_type="bonus", units=Decimal("10"))
+    unvalued = _instrument(session, user.id, symbol="UNPRICED", current_nav=None)
+    _txn(session, user.id, unvalued.id, txn_type="bonus", units=Decimal("10"))
 
-    # Missing USD/INR rate
-    holdings = compute_holdings(session, user_id=user.id, usd_inr_rate=None)
-    by_sym = {h.symbol: h for h in holdings}
+    by_sym = {h.symbol: h for h in compute_holdings(session, user_id=user.id)}
     assert by_sym["AAPL"].price_pnl_inr_paise is None
     assert by_sym["AAPL"].fx_pnl_inr_paise is None
     assert by_sym["UNPRICED"].price_pnl_inr_paise is None
@@ -1043,6 +1102,10 @@ def test_summarize_holdings_absorbs_rounding_imbalance() -> None:
         price_pnl_inr_paise=2_500_000,
         fx_pnl_inr_paise=1_500_000,  # sum is 4_000_000, diff of 1 paisa vs 4_000_001
         nav_staleness_days=0,
+        price_source="market",
+        price_as_of=_D,
+        price_inr=Decimal("1200"),
+        pricing_mode="market",
         supports_price_feed=True,
     )
     rollup = summarize_holdings([h])

@@ -57,11 +57,18 @@ named seams: the connect listener in `core/db.py`, `core/db_errors.py`, `core/cl
    `rate_on(on=clock.today())`. — *Enforced by*: service · *Locked by*: PRD §Verification 13
 6. **Runtime dialect branching lives only in `core/db_errors.py`** (the private `_dialect_insert`,
    behind `insert_skip_existing` and `insert_or_increment`). An external-source cache table
-   (`fx_rates`, `benchmark_nav`) or a counter upsert calls those rather than cloning the branch.
+   (`fx_rates`) or a counter upsert calls those rather than cloning the branch.
    — *Enforced by*: service · *Locked by*: `tests/test_db_errors.py::test_postgres_index_name_matches`
 7. **A partial index declares its predicate for both dialects**, `sqlite_where=` and
    `postgresql_where=`, with identical text. — *Enforced by*: schema ·
    *Locked by*: `tests/test_migration_parity.py::test_partial_index_where_clause_preserved`
+8. **A revision on main is append-only**: never edit or delete it; a schema or seed change is a new
+   revision. A database stamped with a revision never runs it again, so an edit splits fresh
+   databases from existing ones without an error. The one exception is a Postgres-only fix to a
+   revision no Postgres database has run yet, such as the baseline's FK ordering (see its
+   docstring). Squashing the chain again is a new decision: a History line here, and the proof the
+   baseline had (both build the same schema and seed rows) before anything is deleted.
+   — *Enforced by*: convention · *Locked by*: none (an edit leaves nothing a test can see)
 
 ## Out of bounds
 
@@ -121,3 +128,7 @@ grep are cheaper to keep honest than a suppression list.
   (4b) and dual partial-index predicates (7) to rules. CHECKs take the suffix only; the two doubled
   names are renamed. Naive UTC became a hard rule with no tolerated exceptions. The business date
   became IST. Added a metadata lock on money columns.
+- 2026-12-07 — Replaced the 60-revision chain with one baseline, `0001_baseline`, generated from the
+  models and checked against the old chain's head before the old revisions were deleted. No upgrade
+  path from older databases: there was no real data, so they were re-created.
+- 2026-12-07 — Added rule 8: revisions on main are append-only.

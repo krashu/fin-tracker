@@ -222,8 +222,16 @@ class StatementUploadForm(BaseModel):
 
 
 class InvestmentCsvUploadForm(BaseModel):
-    """Non-file field of ``POST /imports/investments``; membership is checked by the route."""
+    """Non-file fields of ``POST /imports/investments``; membership is checked by the route."""
 
     model_config = ConfigDict(extra="forbid")
 
     asset_class: str
+    # Target investment account; omitted (or blank) → the user's default account. Bounded to
+    # int64, or SQLite's bind raises OverflowError (a 500) before the 422 lookup can run.
+    account_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+    @field_validator("account_id", mode="before")
+    @classmethod
+    def _blank_is_none(cls, v: object) -> object:
+        return None if v == "" else v

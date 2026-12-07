@@ -90,7 +90,7 @@ class Account(Base, TimestampMixin):
         default="INR",
         # Python-side default AND server_default, the pairing category.kind documents: the
         # former populates ORM inserts that omit currency, the latter is what a raw
-        # INSERT (a migration, a script, `sqlite3`) relies on. Alembic 0001 has always
+        # INSERT (a migration, a script, `sqlite3`) relies on. The migrations always
         # declared it; the model did not, so `create_all` — the schema every test outside
         # test_migration_parity builds — raised NOT NULL where the migrated DB stored 'INR',
         # and the first Postgres autogenerate would have emitted DROP DEFAULT.

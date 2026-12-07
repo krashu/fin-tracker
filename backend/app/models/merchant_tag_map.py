@@ -55,7 +55,7 @@ class MerchantTagMap(Base, TimestampMixin):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     # 512 (not 256) to match transactions.merchant_normalized and stay ≥
-    # merchant_raw's String(512) (migration 0020). Every write boundary refuses a
+    # merchant_raw's String(512). Every write boundary refuses a
     # merchant that normalizes past this width, never truncating (ADR-0006 rule 3b;
     # services.merchant.MERCHANT_MAX_CHARS); SQLite ignores the cap.
     merchant_normalized: Mapped[str] = mapped_column(String(512))

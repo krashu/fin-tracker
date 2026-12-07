@@ -38,8 +38,8 @@ This created two critical flaws:
    `holdings_service._replay` and `rebuild_realised_lots` maintain independent lot queues per `(account_id, instrument_id)`. A `sell` or `switch_out` in one account cannot consume lots from another account, even for the identical `instrument_id`.
 3. **Realised lots inherit account attribution.**
    `realised_lots` carries `account_id` (`NOT NULL`) with composite FK `(account_id, user_id) REFERENCES investment_accounts(id, user_id)`, guaranteeing that both `buy_txn_id` and `sell_txn_id` belong to the same account.
-4. **Default account backfill for historical data.**
-   Migration 0050 creates a default `InvestmentAccount(name="Default Portfolio", account_type="manual", provider="manual", external_account_ref="default")` for every existing user with transactions and assigns historical rows before enforcing `NOT NULL` and composite FK constraints.
+4. **No migration or registration seeds an investment account; a write that names none gets a default.**
+   A manual entry or import without an account goes to the user's first active account; with none, `get_or_create_default_investment_account` reactivates or creates `InvestmentAccount(name="Default Portfolio", account_type="manual", provider="manual", external_account_ref="default")`.
 5. **Tenant isolation.**
    `investment_accounts` enforces `UniqueConstraint("id", "user_id")` and `UniqueConstraint("user_id", "provider", "external_account_ref")`. Single-row reads filter `WHERE id = :id AND user_id = :uid` (miss = 404). Assigning another user's `account_id` returns 422. Deleting a user teardown cascades `investment_accounts`.
 
@@ -49,4 +49,9 @@ This created two critical flaws:
 
 - **Tax Accuracy**: Conforms exactly to CBDT Circular No. 768 and broker contract note accounting.
 - **Multi-Broker Transparency**: The UI can cleanly filter holdings by broker (`All` | `Zerodha` | `INDmoney` | `Manual`) and calculate account-level totals.
-- **Migration**: Requires a 3-step Alembic batch migration on SQLite (`batch_alter_table`) to backfill the default account before enforcing the non-nullable composite FK.
+
+## History
+
+- 2026-12-07 — Rule 4 restated. It said migration 0050 backfills a "Default Portfolio" for existing
+  users; that revision went with the old chain (ADR-0001 History), so the default is now only made
+  when a write needs one. Dropped the Consequences line about that backfill migration.

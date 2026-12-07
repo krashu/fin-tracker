@@ -1,88 +1,38 @@
-"""Tests for market pricing models, store, query, ratelimit, jobs, and worker (ADR-0021)."""
+"""Tests for market pricing models, store, query and ratelimit (ADR-0021, ADR-0022)."""
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
-from decimal import Decimal
+from datetime import date
 from fractions import Fraction
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Base
-from app.models.market_pricing import (
-    COVERAGE_OK,
-    COVERAGE_PENDING,
-)
 from app.services.market_pricing import (
     FetchResult,
     HostGate,
     HostPolicy,
-    InstrumentNotFound,
     PricePoint,
-    PriceWorker,
     SplitEvent,
-    StaticUsageSource,
     UnsupportedPriceKey,
     apply_fetch_result,
-    collect_garbage,
     ensure_instrument,
     from_micros,
-    get_instrument,
-    pin,
-    pinned_ids,
+    latest_dates,
+    mark_error,
+    mark_not_found,
     price_on,
+    record_point,
     resolve_price_key,
     split_adjust,
     split_factor,
     splits_for,
     to_micros,
-    track,
-    unpin,
     upsert_prices,
 )
-
-
-class SimClock:
-    def __init__(self, start: datetime = datetime(2026, 11, 20, 6, 0, 0)):
-        self.now = start
-        self.mono = 1000.0
-        self.slept: list[float] = []
-
-    def __call__(self) -> datetime:
-        return self.now
-
-    def monotonic(self) -> float:
-        return self.mono
-
-    def sleep(self, seconds: float) -> None:
-        self.slept.append(seconds)
-        self.advance(seconds=seconds)
-
-    def advance(self, **kwargs) -> None:
-        delta = timedelta(**kwargs)
-        self.now += delta
-        self.mono += delta.total_seconds()
-
-
-class FakeProvider:
-    def __init__(self, name: str):
-        self.name = name
-        self.series: dict[str, list[PricePoint]] = {}
-        self.splits: dict[str, list[SplitEvent]] = {}
-        self.failures: dict[str, list[Exception]] = {}
-        self.calls: list[tuple[str, date | None]] = []
-
-    def fetch_history(self, symbol: str, start: date | None = None) -> FetchResult:
-        self.calls.append((symbol, start))
-        queue = self.failures.get(symbol) or self.failures.get("*")
-        if queue:
-            raise queue.pop(0)
-        if symbol not in self.series:
-            raise InstrumentNotFound(f"unknown symbol {symbol}")
-        points = [p for p in self.series[symbol] if start is None or p.day >= start]
-        return FetchResult(points=points, splits=list(self.splits.get(symbol, [])))
+from tests.price_fakes import SimClock
 
 
 @pytest.fixture
@@ -140,6 +90,24 @@ def test_symbols_resolution():
         resolve_price_key("INVALID_ISIN")
 
 
+@pytest.mark.parametrize(
+    ("price_key", "provider_symbol", "currency"),
+    [
+        ("NSE:INFY", "INFY.NS", "INR"),
+        ("BSE:RELIANCE", "RELIANCE.BO", "INR"),
+        ("BSE:500325", "500325.BO", "INR"),
+        ("NASDAQ:AAPL", "AAPL", "USD"),
+        ("NYSE:BRK.B", "BRK-B", "USD"),  # Yahoo writes share classes with a dash
+        ("YAHOO:VOO", "VOO", "USD"),
+        ("NSE:GOLDBEES", "GOLDBEES.NS", "INR"),
+    ],
+)
+def test_provider_symbol_mapping(price_key: str, provider_symbol: str, currency: str) -> None:
+    res = resolve_price_key(price_key)
+
+    assert (res.provider_symbol, res.currency) == (provider_symbol, currency)
+
+
 def test_money_conversions():
     assert to_micros("100.50") == 1_005_000
     assert to_micros(100) == 1_000_000
@@ -158,7 +126,8 @@ def test_money_conversions():
 def test_ensure_instrument_and_upsert(session: Session):
     inst = ensure_instrument(session, "NSE:INFY")
     assert inst.id is not None
-    assert inst.coverage.status == COVERAGE_PENDING
+    assert inst.not_found_count == 0
+    assert inst.last_error_category is None
 
     d1 = date(2026, 11, 1)
     d2 = date(2026, 11, 2)
@@ -192,7 +161,7 @@ def test_splits_and_adjustments(session: Session):
         points=[PricePoint(d1, 2000_0000), PricePoint(d2, 1000_0000)],
         splits=[SplitEvent(split_date, Fraction(2), Fraction(1))],
     )
-    apply_fetch_result(session, inst, res, full_history=True)
+    apply_fetch_result(session, inst, res)
 
     splits = splits_for(session, inst.id)
     assert len(splits) == 1
@@ -205,205 +174,120 @@ def test_splits_and_adjustments(session: Session):
     assert adj[1].nav_micros == 1000_0000
 
 
-def test_pinning(session: Session):
-    inst = pin(session, "INDEX:NSEI", reason="benchmark")
-    assert inst.id in pinned_ids(session)
+def test_upsert_writes_only_new_or_changed_prices(session: Session):
+    inst = ensure_instrument(session, "NSE:INFY")
+    d1, d2, d3 = date(2026, 11, 2), date(2026, 11, 3), date(2026, 11, 4)
+    pts = [PricePoint(d1, 1500_0000), PricePoint(d2, 1520_0000)]
+    assert upsert_prices(session, inst.id, pts) == 2
 
-    unpin(session, "INDEX:NSEI")
-    assert inst.id not in pinned_ids(session)
+    assert upsert_prices(session, inst.id, pts) == 0  # identical: nothing written
+
+    corrected = [PricePoint(d1, 1501_0000)]
+    assert upsert_prices(session, inst.id, corrected) == 1  # changed price overwrites
+    stored = price_on(session, inst.id, d1)
+    assert stored is not None and stored.nav_micros == 1501_0000
+
+    assert upsert_prices(session, inst.id, [PricePoint(d3, 1530_0000)]) == 1  # new date inserts
+
+
+def test_mark_not_found_makes_a_key_dead_on_the_third_answer(session: Session):
+    inst = ensure_instrument(session, "NSE:GONE")
+
+    assert mark_not_found(session, inst, "unknown symbol") is False
+    assert mark_not_found(session, inst, "unknown symbol") is False
+    assert inst.upstream_dead is False
+    assert inst.not_found_count == 2
+    assert inst.last_error_category == "not_found"
+
+    assert mark_not_found(session, inst, "unknown symbol") is True
+    assert inst.upstream_dead is True
+    assert inst.not_found_count == 3
+
+
+def test_mark_not_found_truncates_the_message(session: Session):
+    inst = ensure_instrument(session, "NSE:GONE")
+    mark_not_found(session, inst, "x" * 900)
+    assert inst.last_error is not None and len(inst.last_error) == 500
+
+
+def test_mark_error_records_category_and_message_without_counting_not_found(session: Session):
+    inst = ensure_instrument(session, "NSE:SLOW")
+    mark_error(session, inst, "rate_limited", "429 Too Many Requests")
+    assert inst.last_error_category == "rate_limited"
+    assert inst.last_error == "429 Too Many Requests"
+    assert inst.not_found_count == 0
+    assert inst.upstream_dead is False
+
+
+def test_apply_fetch_result_clears_error_state(session: Session):
+    inst = ensure_instrument(session, "NSE:RECOVER")
+    mark_not_found(session, inst, "unknown symbol")
+    mark_not_found(session, inst, "unknown symbol")
+    mark_error(session, inst, "network", "connection reset")
+
+    written = apply_fetch_result(
+        session, inst, FetchResult(points=[PricePoint(date(2026, 11, 2), 100_0000)])
+    )
+
+    assert written == 1
+    assert inst.not_found_count == 0
+    assert inst.last_error_category is None
+    assert inst.last_error is None
+
+
+def test_record_point_writes_one_price(session: Session):
+    inst = ensure_instrument(session, "NSE:ONE")
+    point = PricePoint(date(2026, 11, 2), 100_0000)
+    assert record_point(session, inst, point) == 1
+    assert record_point(session, inst, point) == 0
+
+
+def test_latest_dates_returns_the_newest_date_per_id_in_one_query(session: Session):
+    a = ensure_instrument(session, "NSE:AAA")
+    b = ensure_instrument(session, "NSE:BBB")
+    empty = ensure_instrument(session, "NSE:EMPTY")
+    upsert_prices(
+        session,
+        a.id,
+        [PricePoint(date(2026, 11, 2), 1_0000), PricePoint(date(2026, 11, 5), 2_0000)],
+    )
+    upsert_prices(session, b.id, [PricePoint(date(2026, 11, 3), 3_0000)])
+    ids = [a.id, b.id, empty.id]
+    expected = {a.id: date(2026, 11, 5), b.id: date(2026, 11, 3)}
+    session.commit()
+
+    statements: list[str] = []
+
+    @event.listens_for(session.get_bind(), "before_cursor_execute")
+    def _count(_conn, _cursor, statement, *_args) -> None:  # noqa: ANN001 - SA event signature
+        statements.append(statement)
+
+    result = latest_dates(session, ids)
+
+    assert result == expected
+    assert len(statements) == 1
+    assert latest_dates(session, []) == {}
 
 
 # ---------------------------------------------------------------------------
-# Rate Limiting & Circuit Breaker tests
+# Rate limiting (pacing only)
 # ---------------------------------------------------------------------------
 
 
-def test_host_gate_circuit_breaker(session: Session):
+def test_host_gate_paces_one_host_and_leaves_others_alone():
     clock = SimClock()
     gate = HostGate(
-        {"yahoo": HostPolicy(base_pause_s=100.0, max_pause_s=800.0)},
-        clock=clock,
+        {"yahoo": HostPolicy(min_interval_s=2.0, jitter_s=0.0)},
+        default=HostPolicy(min_interval_s=5.0, jitter_s=0.0),
         monotonic=clock.monotonic,
         sleep=clock.sleep,
+        rng=lambda: 0.0,
     )
 
-    assert gate.paused_until(session, "yahoo") is None
+    assert gate.wait_turn("yahoo") == 0.0  # first call goes straight through
+    assert gate.wait_turn("yahoo") == pytest.approx(2.0)  # second waits the policy gap
+    assert clock.slept == [pytest.approx(2.0)]
 
-    # First trip: pauses for 100s
-    paused_until = gate.trip(session, "yahoo", reason="429 Too Many Requests")
-    assert paused_until == clock.now + timedelta(seconds=100)
-    assert "yahoo" in gate.paused_hosts(session)
-
-    # Second trip: doubles to 200s
-    paused_until_2 = gate.trip(session, "yahoo", reason="429 Too Many Requests")
-    assert paused_until_2 == clock.now + timedelta(seconds=200)
-
-    # Success clears
-    gate.record_success(session, "yahoo")
-    assert gate.paused_until(session, "yahoo") is None
-
-
-# ---------------------------------------------------------------------------
-# Worker tests
-# ---------------------------------------------------------------------------
-
-
-def test_price_worker_drain(sessions, session: Session):
-    clock = SimClock()
-    gate = HostGate(clock=clock, monotonic=clock.monotonic, sleep=clock.sleep)
-    provider = FakeProvider("yahoo")
-    d1 = date(2026, 11, 10)
-    provider.series["RELIANCE.NS"] = [PricePoint(d1, 2500_0000)]
-
-    track(session, ["NSE:RELIANCE"], now=clock())
-    session.commit()
-
-    worker = PriceWorker(sessions, {"yahoo": provider}, gate, clock=clock)
-    handled = worker.drain(max_jobs=5)
-    assert handled == 1
-
-    with sessions() as s:
-        refreshed = get_instrument(s, "NSE:RELIANCE")
-        assert refreshed is not None
-        assert refreshed.coverage.status == COVERAGE_OK
-        p = price_on(s, refreshed.id, d1)
-        assert p is not None and p.nav_micros == 2500_0000
-
-
-# ---------------------------------------------------------------------------
-# Garbage Collection tests
-# ---------------------------------------------------------------------------
-
-
-def test_collect_garbage(session: Session):
-    # Track an instrument that is not referenced
-    track(session, ["NSE:ORPHAN"])
-    session.commit()
-
-    usage = StaticUsageSource([])
-    t0 = date(2026, 1, 1)
-
-    # Run GC: marks as unreferenced_since = t0
-    rep1 = collect_garbage(session, usage, today=t0, grace_days=90, allow_empty_usage=True)
-    assert "NSE:ORPHAN" in rep1.newly_unreferenced
-
-    # 30 days later: still in grace period
-    t1 = t0 + timedelta(days=30)
-    rep2 = collect_garbage(session, usage, today=t1, grace_days=90, allow_empty_usage=True)
-    assert "NSE:ORPHAN" in rep2.waiting
-
-    # 91 days later: evicted
-    t2 = t0 + timedelta(days=91)
-    rep3 = collect_garbage(session, usage, today=t2, grace_days=90, allow_empty_usage=True)
-    assert "NSE:ORPHAN" in rep3.evicted
-    session.commit()
-
-    assert get_instrument(session, "NSE:ORPHAN") is None
-
-
-# ---------------------------------------------------------------------------
-# MarketDataService Facade tests
-# ---------------------------------------------------------------------------
-
-
-def test_market_data_service_facade(session: Session):
-    from app.services.market_data_service import (
-        apply_locf_to_dates,
-        from_nav_micros,
-        get_nav_as_of,
-        get_nav_history_series,
-        record_market_nav,
-        to_nav_micros,
-        track_instrument,
-    )
-
-    assert to_nav_micros("123.4567") == 1234567
-    assert from_nav_micros(1234567) == Decimal("123.4567")
-
-    d1 = date(2026, 11, 10)
-    d2 = date(2026, 11, 12)
-
-    record_market_nav(session, "NSE:WIPRO", d1, 500_0000)
-    session.commit()
-
-    # LOCF lookup on exact date
-    nav_d1 = get_nav_as_of(session, "NSE:WIPRO", d1)
-    assert nav_d1 == 500_0000
-
-    # LOCF lookup on later date carries forward
-    nav_d2 = get_nav_as_of(session, "NSE:WIPRO", d2)
-    assert nav_d2 == 500_0000
-
-    # Date mapping
-    locf_map = apply_locf_to_dates(session, "NSE:WIPRO", [d1, d1 + timedelta(days=1), d2])
-    assert locf_map[d1] == 500_0000
-    assert locf_map[d1 + timedelta(days=1)] == 500_0000
-    assert locf_map[d2] == 500_0000
-
-    # History series
-    series = get_nav_history_series(session, "NSE:WIPRO", d1, d2)
-    assert len(series) == 3
-    assert [p.day for p in series] == [d1, d1 + timedelta(days=1), d2]
-
-    # Track instrument
-    inst = track_instrument(session, "NSE:WIPRO")
-    assert inst.price_key == "NSE:WIPRO"
-
-
-# ---------------------------------------------------------------------------
-# Provider tests
-# ---------------------------------------------------------------------------
-
-
-def test_parse_navall():
-    from app.services.market_pricing.providers.amfi import parse_navall
-
-    raw_text = (
-        "Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;NAV;Date\n"
-        "119551;INF209KA12Z1;INF209KA13Z9;ABSL Banking & PSU Debt Fund;111.0395;06-Mar-2026\n"
-        "122639;INF879O01027;;PPFAS Flexi Cap Fund - Direct Plan - Growth;85.1234;06-Mar-2026\n"
-    )
-    records = parse_navall(raw_text)
-    assert len(records) == 2
-    rec1 = records[0]
-    assert rec1.scheme_code == "119551"
-    assert "INF209KA12Z1" in rec1.isins
-    assert rec1.nav_micros == 111_0395
-    assert rec1.day == date(2026, 3, 6)
-
-    rec2 = records[1]
-    assert rec2.scheme_code == "122639"
-    assert rec2.isins == ("INF879O01027",)
-    assert rec2.nav_micros == 85_1234
-
-
-# ---------------------------------------------------------------------------
-# Maintenance tests
-# ---------------------------------------------------------------------------
-
-
-def test_maintenance_sqlite_stats(mem_engine, tmp_path):
-    from app.services.market_pricing.maintenance import (
-        backup,
-        checkpoint,
-        db_stats,
-        vacuum_if_fragmented,
-    )
-
-    stats = db_stats(mem_engine)
-    assert "page_size" in stats
-    assert "free_ratio" in stats
-
-    checkpoint(mem_engine)
-    assert not vacuum_if_fragmented(mem_engine, threshold=0.99)
-
-    # Test file-based engine for VACUUM INTO backup
-    file_db = tmp_path / "test.db"
-    file_engine = create_engine(f"sqlite:///{file_db.as_posix()}")
-    Base.metadata.create_all(file_engine)
-
-    backup_dir = tmp_path / "backups"
-    archive = backup(file_engine, backup_dir, keep=3)
-    assert archive is not None
-    assert archive.exists()
-    file_engine.dispose()
+    assert gate.wait_turn("mfapi") == 0.0  # another host does not wait on yahoo
+    assert clock.slept == [pytest.approx(2.0)]
+    assert gate.seconds_until_slot("mfapi") == pytest.approx(5.0)  # but has its own gap

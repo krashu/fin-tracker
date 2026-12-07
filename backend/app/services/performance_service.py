@@ -17,7 +17,7 @@ NAV cache may not cover; that is the flags working, not a regression.
 
 Key correctness pins (baked in + tested):
 
-* **Both legs source the identical flow set** (``_source_portfolio_cashflows`` — the NAV-bearing
+* **Both legs source the identical flow set** (``_source_portfolio_cashflows`` — the valued
   currently-held holdings). Alpha is "vs the index, on what I still hold", not lifetime PME.
 * **Forward pricing** (SEBI): a cashflow is priced at the *next-available* NAV (date ≥ flow);
   one dated past the cache clamps to the latest NAV and flags ``benchmark_cache_stale``. A flow
@@ -26,22 +26,24 @@ Key correctness pins (baked in + tested):
 * **Terminal** = the *latest-available* NAV (date ≤ ``as_of``); if ``as_of`` predates the cache
   there is no priceable terminal → ``benchmark_xirr=None`` with a reason.
 * **Decimal discipline**: units accumulate at full precision, rounded once at the terminal
-  (``ROUND_HALF_EVEN``, mirroring ``holdings_service``); NAVs load through the ORM column so
-  ``PriceNative`` decodes the scaled int.
+  (``ROUND_HALF_EVEN``, mirroring ``holdings_service``); NAVs load as ``Decimal`` through
+  ``daily_by_key`` (``from_micros`` decodes the stored integer).
 * **Degenerate guards** *before* the solver: net ``benchmark_units ≤ 0`` (over-sold) or a
   non-positive terminal returns ``None`` + a distinct reason, never a garbage XIRR.
 * **Staleness is shown, not hidden** (PRD §Verification §4 + user decision): ``nav_staleness_days``
-  + ``null_nav_count`` flag a stale portfolio leg; ``fx_staleness_days`` + ``fx_unavailable_count``
-  do the same for the FX layer (a USD holding on a stale / missing rate); alpha is still computed.
-  ``nav_staleness_days`` here means the **held** set — the refresh endpoint's
-  ``catalogue_staleness_days`` is the same arithmetic over every active instrument and will
-  differ; see :func:`_portfolio_nav_staleness`.
+  + ``trade_priced_count`` flag a stale portfolio leg (the latter: holdings valued at their trade
+  price); ``fx_staleness_days`` + ``fx_unavailable_count`` do the same for the FX layer (a USD
+  holding on a stale rate, or a holding PriceBook could not value); alpha is still computed.
+  ``nav_staleness_days`` is the oldest valuation age over the valued held set, the max of each
+  holding's ``nav_staleness_days`` (market close or manual valuation; a trade price has none).
 
-Reads only the cached ``benchmark_nav`` — never fetches mfapi (that is the seed-time job of
-``benchmark_service``). Multi-currency: both legs run the **INR-normalised** cashflow set
-(``_source_portfolio_cashflows`` converts each row at its own ``fx_rate_to_inr``), and the
-benchmark NAVs are INR — so alpha is INR-vs-INR. A USD holding with no cached FX rate can't be
-priced in INR, so it never enters the sourced set (``fx_unavailable_count`` flags it).
+Reads only the stored closes of the benchmark's ``AMFI:<scheme code>`` key (ADR-0022) — never
+fetches (that is the price sync's job). Multi-currency: both legs run the **INR-normalised**
+cashflow set (``_source_portfolio_cashflows`` converts each row at its own ``fx_rate_to_inr``),
+and the benchmark NAVs are INR — so alpha is INR-vs-INR. A USD holding is valued at the newest
+cached rate on or before ``as_of``, or at the rate stamped on its trade before the first cached
+one (ADR-0022 rule 5); only a holding PriceBook cannot value at all stays out of the sourced set
+(``fx_unavailable_count`` flags it).
 """
 
 from __future__ import annotations
@@ -55,14 +57,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.log_config import get_logger
-from app.models import Benchmark, BenchmarkNav, Instrument
+from app.models import Benchmark, Instrument
 from app.schemas.performance import (
     STALENESS_WARN_DAYS,
     BenchmarkUnavailableReason,
     PortfolioPerformance,
 )
 from app.services.fx_service import latest_rate_date
-from app.services.holdings_service import max_staleness_days
+from app.services.market_pricing import daily_by_key
 from app.services.portfolio_service import (
     _safe_xirr,
     compute_portfolio_summary_and_flows,
@@ -87,28 +89,25 @@ def compute_portfolio_performance(
     if benchmark is None:  # pragma: no cover - route guarantees existence
         raise ValueError(f"benchmark {benchmark_id} not found")
 
-    summary, per_instrument = compute_portfolio_summary_and_flows(
+    summary, per_instrument, nav_staleness_days = compute_portfolio_summary_and_flows(
         session, user_id=user_id, as_of=as_of
     )
-    # The NAV-bearing held instruments the portfolio XIRR sourced — replay the SAME set.
+    # The valued held instruments the portfolio XIRR sourced — replay the SAME set.
     sourced_ids = [hx.instrument_id for hx in summary.holding_xirr]
 
-    nav_staleness_days = _portfolio_nav_staleness(
-        session, user_id=user_id, sourced_ids=sourced_ids, as_of=as_of
-    )
     fx_staleness_days = _fx_staleness(
         session, user_id=user_id, sourced_ids=sourced_ids, as_of=as_of
     )
 
     union: list[_Cashflow] = [flow for flows in per_instrument.values() for flow in flows]
 
-    nav_rows = session.execute(
-        select(BenchmarkNav.nav_date, BenchmarkNav.nav)
-        .where(BenchmarkNav.benchmark_id == benchmark_id)
-        .order_by(BenchmarkNav.nav_date.asc())
-    ).all()
-    dates = [r.nav_date for r in nav_rows]
-    navs = [r.nav for r in nav_rows]
+    # Every observed close, unbounded: ``_benchmark_leg`` reads the first and last close to flag
+    # a partial or stale cache and to pick the terminal on or before ``as_of``.
+    closes = daily_by_key(
+        session, f"AMFI:{benchmark.amfi_code}", date.min, date.max, observed_only=True
+    )
+    dates = [day for day, _ in closes]
+    navs = [close for _, close in closes]
 
     value_paise, benchmark_xirr, reason, partial, cache_stale = _benchmark_leg(
         union, dates, navs, as_of
@@ -153,43 +152,11 @@ def compute_portfolio_performance(
         benchmark_cache_stale=cache_stale,
         is_multi_asset=len(summary.allocations) > 1,
         nav_staleness_days=nav_staleness_days,
-        null_nav_count=summary.null_nav_count,
+        trade_priced_count=summary.trade_priced_count,
         fx_staleness_days=fx_staleness_days,
         fx_unavailable_count=summary.fx_unavailable_count,
         benchmark_unavailable_reason=reason,
     )
-
-
-def _portfolio_nav_staleness(
-    session: Session, *, user_id: UUID, sourced_ids: list[int], as_of: date
-) -> int | None:
-    """Max valuation age (days) over the **sourced holdings**, or ``None`` if none priced.
-
-    The population is the point. This is the NAV-bearing, currently-held, FX-priceable set
-    the portfolio XIRR replayed — what the user is actually warned about.
-    ``nav_snapshot_service`` folds the *same* expression
-    (:func:`app.services.holdings_service.max_staleness_days`) over the whole instrument
-    catalogue and reports it as ``catalogue_staleness_days``; the two legitimately differ
-    (an exited-but-unarchived holding ages forever) and used to share this name.
-
-    It re-queries the instruments rather than reusing ``Holding.nav_staleness_days``, which
-    now exists: that field covers every *current position*, while ``sourced_ids`` is the
-    narrower set the XIRR actually replayed (a priced USD holding with no cached FX rate is
-    a holding but not a source). Folding the two would silently widen this number. Keeping
-    the query is deliberate, not an oversight to clean up.
-    (FX normalisation now happens upstream in ``_source_portfolio_cashflows``
-    / the holdings rollup, so the former non-INR guard here is gone — a USD holding
-    replays correctly.) ``sourced_ids`` are already user-scoped; ``user_id`` is restated
-    for symmetry with the rest of the module so no owned read trusts a derived id set.
-    """
-    if not sourced_ids:
-        return None
-    rows = session.execute(
-        select(Instrument.nav_updated_at).where(
-            Instrument.id.in_(sourced_ids), Instrument.user_id == user_id
-        )
-    ).all()
-    return max_staleness_days((nu for (nu,) in rows), as_of=as_of)
 
 
 def _fx_staleness(

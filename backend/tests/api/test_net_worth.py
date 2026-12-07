@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
@@ -304,3 +305,14 @@ def test_net_worth_tenant_isolation(
     assert resp_b_waterfall.status_code == 200
     assert resp_b_waterfall.json()["gross_income_paise"] == 0
     assert resp_b_waterfall.json()["total_living_expenses_paise"] == 0
+
+
+@pytest.mark.parametrize("path", ["/api/v1/net-worth/summary", "/api/v1/net-worth/timeline"])
+@pytest.mark.parametrize("as_of", ["9999-12-31", "0001-06-01"])
+def test_net_worth_rejects_implausible_as_of(
+    client: TestClient, seeded_user: User, path: str, as_of: str
+) -> None:
+    """The sweep walks day by day from the first record to ``as_of``: year 9999 ran ~3M
+    iterations and then overflowed ``date``; year 1 overflowed on the 1-year lookback."""
+    resp = client.get(path, params={"as_of": as_of})
+    assert resp.status_code == 422, resp.text

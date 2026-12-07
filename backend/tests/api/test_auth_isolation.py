@@ -170,14 +170,6 @@ def test_instruments_are_isolated_per_user(unauth_client: TestClient) -> None:
     )
     assert unauth_client.delete(f"/api/v1/instruments/{iid}").status_code == 404
 
-    # B has no instruments, so refresh-navs processes none of A's rows (and makes no
-    # network call — the fetch is gated on the user's own instrument set).
-    r = unauth_client.post("/api/v1/instruments/refresh-navs")
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["mf_updated"] == 0
-    assert body["equity_updated"] == 0
-
 
 def test_investment_transactions_are_isolated_per_user(unauth_client: TestClient) -> None:
     _register(unauth_client, "inv-owner@example.com")
@@ -884,6 +876,39 @@ def test_statement_upload_into_a_foreign_account_422(unauth_client: TestClient) 
 
     assert resp.status_code == 422
     assert resp.json()["detail"] == "account not found or archived"
+
+
+def test_investment_csv_import_into_a_foreign_account_422(
+    unauth_client: TestClient, session: Session
+) -> None:
+    """ADR-0003 rule 9: an investment CSV imported into another user's investment account is a
+    422, and writes nothing there."""
+    _register(unauth_client, "csv-owner@example.com")
+    r = unauth_client.post(
+        "/api/v1/investment-accounts",
+        json={"name": "Zerodha A", "account_type": "demat", "provider": "zerodha"},
+    )
+    assert r.status_code == 201, r.text
+    a_account = r.json()["id"]
+
+    unauth_client.cookies.clear()
+    _register(unauth_client, "csv-intruder@example.com")
+
+    resp = unauth_client.post(
+        "/api/v1/imports/investments",
+        data={"asset_class": "indian_equity", "account_id": str(a_account)},
+        files={
+            "file": (
+                "t.csv",
+                b"date,type,symbol,units,price,amount\n2024-01-01,buy,INFY,10,100,1000\n",
+                "text/csv",
+            )
+        },
+    )
+
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == "investment account not found or inactive"
+    assert session.scalars(select(InvestmentTransaction)).all() == []
 
 
 def test_archive_reassign_to_foreign_category_422(unauth_client: TestClient) -> None:

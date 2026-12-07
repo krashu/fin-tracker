@@ -12,7 +12,7 @@ every ``_reject_reason`` per-type branch.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -31,6 +31,7 @@ from app.models import (
 )
 from app.parsers.investment_csv import ParsedInvestmentRow
 from app.services import investment_import_service
+from app.services.fx_service import FxFetcher, FxRefreshResult
 from app.services.investment_import_service import (
     _fingerprint,
     _reject_reason,
@@ -493,7 +494,7 @@ def test_usd_row_without_rate_rejected_and_batch_not_completed(
     )
     assert result.txns_imported == 0
     assert result.rows_rejected == 1
-    assert result.warnings[0].startswith("row ") and "/fx/refresh" in result.warnings[0]
+    assert result.warnings[0].startswith("row ") and "isn't available yet" in result.warnings[0]
     # No instrument is left behind (ADR-0016 rule 2), and no transaction lands.
     assert _count(session, Instrument) == 0
     assert result.instruments_new == 0
@@ -615,7 +616,7 @@ def test_fingerprint_disambiguates_amount_from_units() -> None:
 
 def test_fingerprint_units_are_hashed_at_8dp_scale() -> None:
     """Trailing-zero reprints hash identically — the payload carries the 8-dp scaled int,
-    not the as-written decimal string. This is also the value migration 0027's recompute
+    not the as-written decimal string. This is also the value a recompute migration
     must read (the raw stored column), so pin it."""
     assert _fingerprint(instrument_id=1, row=_row(units=Decimal("1.5"))) == _fingerprint(
         instrument_id=1, row=_row(units=Decimal("1.50000000"))
@@ -922,3 +923,101 @@ def test_same_day_sell_before_buy_is_not_an_oversell(session: Session, user: Use
         " \u2014 none of this instrument's rows were imported"
     ]
     assert session.scalar(select(Instrument).where(Instrument.symbol == "PPFCF")) is None
+
+
+# --------------------------------------------------------------------------- #
+# ADR-0022 rule 6 — one fetch per import, before any row is stamped
+# --------------------------------------------------------------------------- #
+def _import_with(session: Session, user_id: UUID, csv: bytes, fetcher: FxFetcher, asset_class: str):  # type: ignore[no-untyped-def]
+    return import_investment_csv(
+        user_id=user_id,
+        file_bytes=csv,
+        default_asset_class=asset_class,  # type: ignore[arg-type]
+        session=session,
+        fx_fetcher=fetcher,
+    )
+
+
+def test_usd_import_fetches_once_for_the_whole_range(session: Session, user: User) -> None:
+    calls: list[tuple[date, date]] = []
+
+    def fetcher(s: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        for d in days:
+            if d.weekday() < 5:
+                s.add(
+                    FxRateQuote(
+                        date=d,
+                        from_currency="USD",
+                        to_currency="INR",
+                        rate=Decimal(80 + d.day),
+                        source="seed",
+                    )
+                )
+        s.flush()
+        return FxRefreshResult()
+
+    result = _import_with(
+        session,
+        user.id,
+        _csv(
+            "2026-06-22,buy,AAPL,3,100,300,USD",
+            "2026-06-01,buy,AAPL,1,100,100,USD",
+            "2026-06-10,buy,AAPL,2,100,200,USD",
+            header=_USD_HEADER,
+        ),
+        fetcher,
+        "us_equity",
+    )
+
+    assert result.txns_imported == 3
+    assert calls == [(date(2026, 6, 1) - timedelta(days=10), date(2026, 6, 22))]
+    stamped = {t.date: t.fx_rate_to_inr for t in session.scalars(select(InvestmentTransaction))}
+    assert stamped == {
+        date(2026, 6, 1): Decimal(81),
+        date(2026, 6, 10): Decimal(90),
+        date(2026, 6, 22): Decimal(102),
+    }
+
+
+def test_usd_import_failed_fetch_rejects_only_stale_rows(session: Session, user: User) -> None:
+    _seed_fx(session, "81", date(2026, 6, 1))
+    calls: list[tuple[date, date]] = []
+
+    def down(s: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        return FxRefreshResult(fetch_errors=1)
+
+    result = _import_with(
+        session,
+        user.id,
+        _csv(
+            "2026-06-03,buy,AAPL,1,100,100,USD",
+            "2026-06-22,buy,AAPL,2,100,200,USD",
+            header=_USD_HEADER,
+        ),
+        down,
+        "us_equity",
+    )
+
+    assert calls == [(date(2026, 6, 2), date(2026, 6, 22))]
+    assert result.txns_imported == 1
+    assert result.rows_rejected == 1
+    kept = session.scalars(select(InvestmentTransaction)).all()
+    assert [(t.date, t.fx_rate_to_inr) for t in kept] == [(date(2026, 6, 3), Decimal(81))]
+
+
+def test_inr_import_never_fetches(session: Session, user: User) -> None:
+    calls: list[tuple[date, date]] = []
+
+    def fetcher(s: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        return FxRefreshResult(fetch_errors=1)
+
+    result = _import_with(
+        session, user.id, _csv("2024-01-01,buy,INFY,10,100,1000"), fetcher, "indian_equity"
+    )
+
+    assert result.txns_imported == 1
+    assert calls == []

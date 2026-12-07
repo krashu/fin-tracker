@@ -9,9 +9,11 @@
  * are ratios → never masked; only the ₹ figures wrap <Sensitive>. The honesty notes below
  * the tiles are PRD-required, not decoration: the benchmark is a post-expense *fund* (not
  * the raw index); `partial` (history gap), `benchmark_cache_stale` (refresh needed),
- * `is_multi_asset` (rough yardstick), a stale-valuation warning, and the two FX caveats
- * (`fx_staleness_days` = the USD→INR rate used is old; `fx_unavailable_count` = priced USD
- * holdings left out entirely) each surface a caveat rather than letting a wrong number
+ * `is_multi_asset` (rough yardstick), a stale-valuation warning, `trade_priced_count`
+ * (holdings valued at their last trade price, which carry no staleness of their own) and
+ * the two FX caveats (`fx_staleness_days` = the USD→INR rate used is old;
+ * `fx_unavailable_count` = holdings with no price, or a USD price with no rate, left out
+ * entirely) each surface a caveat rather than letting a wrong number
  * stand. When the benchmark return can't be solved we show "—" with the reason, never a
  * fabricated figure.
  */
@@ -47,7 +49,7 @@ function signedRatio(value: number | null): { sign: string; color: string } {
 const REASON_TEXT: Record<BenchmarkUnavailableReason, string> = {
   no_portfolio_cashflows: "Record some investments to compare against the market.",
   no_benchmark_data:
-    "This benchmark's NAV history hasn't been loaded yet — run the benchmark refresh.",
+    "This benchmark's history arrives with the next price sync, or press Refresh prices.",
   as_of_before_inception:
     "This fund's history doesn't reach back far enough for the comparison.",
   negative_units:
@@ -233,6 +235,7 @@ function honestyNotes(perf: {
   benchmark_cache_stale: boolean;
   is_multi_asset: boolean;
   nav_staleness_days: number | null;
+  trade_priced_count: number;
   fx_staleness_days: number | null;
   fx_unavailable_count: number;
 }): string[] {
@@ -243,14 +246,14 @@ function honestyNotes(perf: {
     );
   if (perf.benchmark_cache_stale)
     notes.push(
-      "⚠ Benchmark NAV history lags recent activity — refresh benchmark NAVs for an exact comparison.",
+      "⚠ Benchmark prices lag recent activity — they update with the daily price sync, or press Refresh prices for an exact comparison.",
     );
   if (perf.is_multi_asset)
     notes.push(
       "Your portfolio spans multiple asset classes; this single-asset index is a rough yardstick.",
     );
   // "Refresh, or update by hand" rather than "refresh them": for fd / bond / nps / gold /
-  // other there is no price source, so refresh-navs returns them as `skipped` and the
+  // other there is no price source, so the price sync skips them and the
   // advice to press sync is unactionable — and after step 20 those are exactly the
   // holdings whose real age this number finally reflects.
   if (
@@ -267,10 +270,16 @@ function honestyNotes(perf: {
     notes.push(
       `⚠ The USD→INR rate used is ${perf.fx_staleness_days} days old — your USD holdings’ INR value has drifted since.`,
     );
-  // Not "unpriced": these holdings have a NAV, they just can't be converted.
+  // Valued at a last trade price: inside the number, but not a market valuation, and the
+  // server sends no staleness for it, so nothing above would warn.
+  if (perf.trade_priced_count > 0)
+    notes.push(
+      `${perf.trade_priced_count} holding${perf.trade_priced_count === 1 ? " is" : "s are"} valued at ${perf.trade_priced_count === 1 ? "its" : "their"} last trade price, not a market price — alpha is only as good as those prices.`,
+    );
+  // PriceBook could not value these (no price, or a USD price with no rate).
   if (perf.fx_unavailable_count > 0)
     notes.push(
-      `⚠ ${perf.fx_unavailable_count} priced USD holding${perf.fx_unavailable_count === 1 ? "" : "s"} left out of this comparison — no USD→INR rate is cached.`,
+      `⚠ ${perf.fx_unavailable_count} holding${perf.fx_unavailable_count === 1 ? "" : "s"} with no price left out of this comparison.`,
     );
   return notes;
 }

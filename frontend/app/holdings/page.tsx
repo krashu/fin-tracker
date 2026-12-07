@@ -6,6 +6,7 @@
 import { Suspense } from "react";
 import { PageHeader } from "@/components/shell/page-header";
 import { RefreshPricesButton } from "@/components/refresh-prices-button";
+import { PriceStatusBanner } from "@/components/price-status-banner";
 import { HoldingsView } from "./holdings-view";
 
 export default function HoldingsPage() {
@@ -14,8 +15,9 @@ export default function HoldingsPage() {
       <PageHeader
         title="Holdings"
         description="Current positions, computed FIFO from your investment transactions."
-        actions={<RefreshPricesButton scope="navs" />}
+        actions={<RefreshPricesButton />}
       />
+      <PriceStatusBanner />
       <Suspense fallback={<div className="mt-6 text-[13px] text-muted-foreground">Loading holdings…</div>}>
         <HoldingsView />
       </Suspense>

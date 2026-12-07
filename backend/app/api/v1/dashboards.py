@@ -75,7 +75,6 @@ from app.services.category_service import (
     round_paise_div,
     spend_category_ids_by_nature,
 )
-from app.services.fx_service import latest_rate
 from app.services.holdings_service import compute_holdings, summarize_holdings
 from app.services.merchant_alias import is_unknown_via, load_alias_resolver
 from app.services.net_worth_service import compute_cashflow_waterfall
@@ -1049,10 +1048,10 @@ def overview(
     so an opening balance there would double-count the same money once itemised
     (``AccountCreate`` pins it to 0; rows predating that rule are inert here).
     **Portfolio value** = the INR
-    rollup (``current_value_paise``) over holdings with a NAV (null-NAV holdings
-    count as 0, never their cost — same rule as /holdings). USD holdings convert
-    at today's cached USD→INR rate; a priced USD holding with no cached rate is
-    FX-unavailable — excluded from the rollup and surfaced via
+    rollup (``current_value_paise``) over every holding PriceBook values, trade-priced
+    ones included (same rule as /holdings). USD holdings convert at the newest cached
+    USD→INR rate, or at the rate stamped on the trade before the first cached one; a holding
+    PriceBook has no price for is left out of the rollup and surfaced via
     ``fx_unavailable_count`` (cf. /holdings, /portfolio), never silently dropped.
 
     **income / expense / net** come from the same :func:`_period_transaction_metrics` helper
@@ -1203,17 +1202,10 @@ def overview(
         session, user_id=user_id, cat_rows=user_cats
     )
 
-    # Portfolio current value: skip null-NAV holdings (count as 0). USD holdings convert
-    # at the newest cached rate — this is a "now" view with no as-of date, so it must not
-    # depend on which timezone the host thinks "today" is (see /holdings for the same
-    # read). A priced USD holding with no cached rate at all is FX-unavailable → excluded
-    # from the rollup and surfaced via fx_unavailable_count, never silently dropped from
-    # net worth. (/portfolio differs deliberately: it carries a real as_of anchor, so it
-    # resolves the rate at that date.)
-    usd_inr = latest_rate(session)
-    portfolio_rollup = summarize_holdings(
-        compute_holdings(session, user_id=user_id, usd_inr_rate=usd_inr)
-    )
+    # Portfolio current value: every holding PriceBook values counts, trade-priced included
+    # (ADR-0022 rule 4), on today's IST date. A holding it cannot value at all is excluded
+    # from the rollup and surfaced via fx_unavailable_count, never silently dropped.
+    portfolio_rollup = summarize_holdings(compute_holdings(session, user_id=user_id))
     portfolio_value_paise = portfolio_rollup.current_value_paise
 
     # fronted_peer_entries_paise: portion of gross debit spend fronted for peers

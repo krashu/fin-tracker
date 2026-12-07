@@ -13,8 +13,8 @@
 A [user](../../GLOSSARY.md#users--tenancy) authenticates with a short-lived httpOnly-cookie access JWT
 plus a hashed, rotating, family-revocable refresh token. Every [owned table](../../GLOSSARY.md#users--tenancy)
 carries `user_id`; every read restates it, a single-row miss is 404, a cross-user reference is 422 at
-the boundary and unstorable in the DB. `benchmarks`, `benchmark_nav` and `fx_rates` are the only
-global tables.
+the boundary and unstorable in the DB. `benchmarks`, `fx_rates`, `market_instruments`,
+`market_price_history`, `market_corporate_actions` and `price_sync_runs` are the only global tables.
 
 ## Rules
 

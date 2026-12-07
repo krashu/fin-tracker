@@ -6,7 +6,7 @@
 `Category.subcategories`), `app/api/v1/categories.py`, `app/services/provisioning.py`
 (`_DEFAULT_SPEND_TAXONOMY`, `_DEFAULT_INCOME_TAXONOMY`), `app/services/category_service.py`
 (`FALLBACK_CATEGORY_NAME`),
-`app/services/category_colors.py` (`CATEGORY_PALETTE`), migrations `0046_root_category_color` (`ck_categories_root_has_color`) and `0047_retire_card_bill_category`, `app/api/v1/transactions.py` (`list_transactions`),
+`app/services/category_colors.py` (`CATEGORY_PALETTE`), migration `0001_baseline` (`ck_categories_root_has_color`), `app/api/v1/transactions.py` (`list_transactions`),
 `app/api/v1/dashboards.py`, `app/services/backup_import_service.py`, `app/services/guest_service.py`, `app/services/user_teardown.py`,
 `frontend/lib/categories.ts`
 **Supersedes / Related**: ADR-0003 (composite FK), ADR-0004 (bulk teach), ADR-0001
@@ -81,8 +81,7 @@ except by whole-user teardown.
    `::test_palette_neighbours_clear_the_normal_vision_floor`,
    `tests/services/test_backup.py::test_restore_gives_every_root_without_a_color_a_palette_color`,
    `tests/models/test_models.py::test_a_root_category_needs_a_color`,
-   `tests/test_migration_parity.py::test_root_color_migration_adds_the_check_and_keeps_rows`,
-   `::test_root_color_migration_refuses_a_colourless_root`, `::test_seed_categories_have_default_color`,
+   `tests/test_migration_parity.py::test_seed_categories_have_default_color`,
    `tests/api/test_dashboards.py::test_category_trend_colours_its_series_on_the_server`,
    `::test_spend_by_category_rows_carry_their_display_colors`,
    `frontend/lib/category-trend.test.ts` "colours every drill series with the colour the server sent",
@@ -96,8 +95,7 @@ except by whole-user teardown.
    (`role="investment_transfer"`, replacing retired `"system:investment_transfer"`) defaults to
    `nature="excluded"` so linked investment outflows stay out of Living Spend while remaining
    browseable and subcategorizable (`nature=NULL` children inherit `"excluded"` and the role). — *Enforced by*: service ·
-   *Locked by*: `tests/api/test_categories.py::test_fallback_category_cannot_be_archived_or_parented`,
-   `tests/test_migration_parity.py::test_fallback_migration_leaves_one_active_root_other_per_kind`
+   *Locked by*: `tests/api/test_categories.py::test_fallback_category_cannot_be_archived_or_parented`
 9. **[Archive](../../GLOSSARY.md#categories) is soft, one-way, and cascades one level forward, with no
    exceptions.** Archiving a parent stamps the same naive-UTC `archived_at` on it and all its active
    subcategories in one request; archiving a subcategory leaves the parent alone; no API clears

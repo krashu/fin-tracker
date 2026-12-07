@@ -24,16 +24,12 @@ when the target is referenced by another table (``categories`` ←
 trips the child FK the moment the DB holds real data. So CLI migrations run
 with ``PRAGMA foreign_keys=OFF`` — batch preserves row ids, so references stay
 valid across the rebuild — and the running app re-enables FK at connect time
-via ``app/core/db.py``. This used to bite only a populated dev/prod database,
-on the assumption that a fresh in-memory test DB starts empty — that
-assumption broke the moment migration 0032 started seeding real
-``merchant_tag_map`` rows against the default categories for every user,
-because 0033's own ``add_column`` of a ``ForeignKey``'d ``parent_id`` (self-
-referential or not — Alembic's ``requires_recreate_in_batch`` forces a
-recreate for *any* FK'd column addition) now always finds a referencing row
-in play. ``tests/test_migration_parity.py`` builds its migration-running
-engines with FK OFF at connect time for exactly this reason; see
-``_migration_engine`` there.
+via ``app/core/db.py``. A fresh database is not empty either: the baseline
+seeds ``merchant_tag_map`` rows against the v1 user's categories, so a later
+rebuild of a referenced table (Alembic's ``requires_recreate_in_batch`` forces
+one for *any* FK'd column addition) always finds a referencing row in play.
+``tests/test_migration_parity.py`` builds its migration-running engines with FK
+OFF at connect time for the same reason; see ``_migration_engine`` there.
 
 Alembic >=1.19's new ``checkconstraint_byname`` autogenerate plugin does not
 round-trip cleanly against SQLite: every ``Enum(..., native_enum=False,

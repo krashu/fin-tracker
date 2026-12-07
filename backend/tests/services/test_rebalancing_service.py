@@ -10,8 +10,9 @@ Covers:
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -24,7 +25,10 @@ from app.schemas.rebalancing import (
     AllocationTargetCreate,
     AllocationTargetUpdate,
 )
-from app.services import rebalancing_service
+from app.services import holdings_service, rebalancing_service
+
+# A hand-set ``current_nav`` is a manual valuation only from its own date (ADR-0022 rule 4).
+_NAV_ON = datetime(2020, 1, 1)
 
 
 @pytest.fixture()
@@ -234,6 +238,7 @@ def test_drift_solver_and_swedroe_5_25_tolerance(
         currency="INR",
         exchange="NSE",
         current_nav=Decimal("100.00"),
+        nav_updated_at=_NAV_ON,
     )
     gold_inst = Instrument(
         user_id=test_user.id,
@@ -243,6 +248,7 @@ def test_drift_solver_and_swedroe_5_25_tolerance(
         currency="INR",
         exchange="NSE",
         current_nav=Decimal("50.00"),
+        nav_updated_at=_NAV_ON,
     )
     debt_inst = Instrument(
         user_id=test_user.id,
@@ -252,6 +258,7 @@ def test_drift_solver_and_swedroe_5_25_tolerance(
         currency="INR",
         exchange="NSE",
         current_nav=Decimal("1000.00"),
+        nav_updated_at=_NAV_ON,
     )
     session.add_all([eq_inst, gold_inst, debt_inst])
     session.flush()
@@ -394,6 +401,7 @@ def test_tax_aware_rebalance_elss_lock_and_tax_drag(
         currency="INR",
         exchange="MFCentral",
         current_nav=Decimal("200.00"),
+        nav_updated_at=_NAV_ON,
     )
     # Normal Equity Fund (Nifty 50 ETF)
     nifty_inst = Instrument(
@@ -404,6 +412,7 @@ def test_tax_aware_rebalance_elss_lock_and_tax_drag(
         currency="INR",
         exchange="NSE",
         current_nav=Decimal("250.00"),
+        nav_updated_at=_NAV_ON,
     )
     session.add_all([elss_inst, nifty_inst])
     session.flush()
@@ -524,6 +533,7 @@ def test_foreign_usd_assets_included_and_rebalanced(
         currency="USD",
         exchange="NASDAQ",
         current_nav=Decimal("200.00"),
+        nav_updated_at=_NAV_ON,
     )
     # Add Indian stock: 100 shares @ ₹1000 = ₹1,00,000 (10000000 paise).
     infy = Instrument(
@@ -534,6 +544,7 @@ def test_foreign_usd_assets_included_and_rebalanced(
         currency="INR",
         exchange="NSE",
         current_nav=Decimal("1000.00"),
+        nav_updated_at=_NAV_ON,
     )
     session.add_all([aapl, infy])
     session.flush()
@@ -575,3 +586,368 @@ def test_foreign_usd_assets_included_and_rebalanced(
     us_bucket = next(b for b in eval_res.buckets if b.target_key == "us_equity")
     assert us_bucket.actual_value_paise == 16800000
     assert us_bucket.actual_bps == 6269  # 168000 / 268000 = ~62.69%
+
+
+def _target(session: Session, user: User, key: str, bps: int, target_type: str = "asset_class"):
+    return rebalancing_service.create_target(
+        session,
+        user_id=user.id,
+        target_in=AllocationTargetCreate(
+            scope_type="all",
+            target_type=target_type,
+            target_key=key,
+            target_bps=bps,
+            rebalance_threshold_bps=500,
+        ),
+    )
+
+
+def _hold(
+    session: Session,
+    user: User,
+    account: InvestmentAccount,
+    *,
+    symbol: str,
+    name: str,
+    asset_class: str,
+    units: str,
+    nav: str,
+    cost_per_unit: str,
+    bought_on: date,
+    exchange: str = "NSE",
+) -> Instrument:
+    inst = Instrument(
+        user_id=user.id,
+        symbol=symbol,
+        name=name,
+        asset_class=asset_class,
+        currency="INR",
+        exchange=exchange,
+        current_nav=Decimal(nav),
+        nav_updated_at=_NAV_ON,
+    )
+    session.add(inst)
+    session.flush()
+    session.add(
+        InvestmentTransaction(
+            user_id=user.id,
+            account_id=account.id,
+            instrument_id=inst.id,
+            date=bought_on,
+            transaction_type="buy",
+            units=Decimal(units),
+            price_per_unit_native=Decimal(cost_per_unit),
+            amount_native_paise=int(Decimal(units) * Decimal(cost_per_unit) * 100),
+            fx_rate_to_inr=Decimal("1.0"),
+        )
+    )
+    session.flush()
+    return inst
+
+
+def test_slab_taxed_debt_lots_bought_after_april_2023_are_stcg_whatever_the_age(
+    session: Session, test_user: User, test_account: InvestmentAccount
+) -> None:
+    """PRD section 50AA: bond/fd lots bought on/after 2023-04-01 are slab-taxed regardless of
+    holding period. The check tested asset classes that don't exist, so it never fired."""
+    today = clock.today()
+    _target(session, test_user, "bond", 3000)
+    _target(session, test_user, "indian_equity", 7000)
+    _hold(
+        session, test_user, test_account, symbol="OLDBOND", name="Old Bond", asset_class="bond",
+        units="1000", nav="100", cost_per_unit="80", bought_on=date(2022, 1, 3),
+    )  # fmt: skip
+    _hold(
+        session, test_user, test_account, symbol="NEWBOND", name="New Bond", asset_class="bond",
+        units="1000", nav="100", cost_per_unit="80", bought_on=date(2024, 1, 3),
+    )  # fmt: skip
+    _hold(
+        session, test_user, test_account, symbol="EQ", name="Equity Fund",
+        asset_class="indian_equity", units="100", nav="100", cost_per_unit="90",
+        bought_on=today - timedelta(days=800),
+    )  # fmt: skip
+
+    plan = rebalancing_service.plan_rebalancing(
+        session, user_id=test_user.id, mode="full_rebalance", inflow_paise=0, as_of=today
+    )
+
+    by_symbol = {lot.symbol: lot.gain_type for lot in plan.lot_sell_recommendations}
+    assert by_symbol["OLDBOND"] == "ltcg"
+    assert by_symbol["NEWBOND"] == "stcg"
+
+
+def test_a_holding_counts_in_one_bucket_the_most_specific_target(
+    session: Session, test_user: User, test_account: InvestmentAccount
+) -> None:
+    """With targets 'equity' (group) and 'indian_mf' (exact) a mutual fund used to be summed
+    into both, so allocated value exceeded the portfolio."""
+    today = clock.today()
+    equity = _target(session, test_user, "equity", 5000)
+    mf = _target(session, test_user, "indian_mf", 5000)
+    _hold(
+        session, test_user, test_account, symbol="STOCK", name="A Stock",
+        asset_class="indian_equity", units="100", nav="100", cost_per_unit="90",
+        bought_on=today - timedelta(days=400),
+    )  # fmt: skip
+    _hold(
+        session, test_user, test_account, symbol="FUND", name="A Fund", asset_class="indian_mf",
+        units="100", nav="100", cost_per_unit="90", bought_on=today - timedelta(days=400),
+        exchange="MFCentral",
+    )  # fmt: skip
+
+    ev = rebalancing_service.evaluate_rebalancing(session, user_id=test_user.id, as_of=today)
+
+    buckets = {b.target_id: b for b in ev.buckets}
+    assert buckets[equity.id].holding_count == 1
+    assert buckets[mf.id].holding_count == 1
+    assert buckets[equity.id].actual_value_paise == 1_000_000
+    assert buckets[mf.id].actual_value_paise == 1_000_000
+
+
+def test_tag_target_matches_whole_words_not_substrings(
+    session: Session, test_user: User, test_account: InvestmentAccount
+) -> None:
+    """Tag 'gold' matched any name or symbol containing the letters, e.g. 'Goldman Sachs'."""
+    today = clock.today()
+    tag = _target(session, test_user, "gold", 5000, target_type="tag")
+    _hold(
+        session, test_user, test_account, symbol="GSNIFTY", name="Goldman Sachs Nifty 50 ETF",
+        asset_class="indian_equity", units="100", nav="100", cost_per_unit="90",
+        bought_on=today - timedelta(days=400),
+    )  # fmt: skip
+    _hold(
+        session, test_user, test_account, symbol="GOLDBEES", name="Nippon India Gold BeES",
+        asset_class="indian_equity", units="100", nav="100", cost_per_unit="90",
+        bought_on=today - timedelta(days=400),
+    )  # fmt: skip
+
+    ev = rebalancing_service.evaluate_rebalancing(session, user_id=test_user.id, as_of=today)
+
+    bucket = next(b for b in ev.buckets if b.target_id == tag.id)
+    assert bucket.holding_count == 1
+
+
+@pytest.mark.parametrize(
+    ("key", "name", "expected"),
+    [
+        ("nifty", "HDFC Nifty50 Equal Weight Index Fund", True),
+        ("midcap", "Motilal Oswal Nifty Midcap150 Index Fund", True),
+        ("nifty50", "UTI Nifty50 Index Fund", True),
+        ("nifty50", "Navi Nifty500 Index Fund", False),
+        ("gold", "Goldman Sachs Nifty 50 ETF", False),
+    ],
+)
+def test_tag_word_boundary_falls_between_letters_and_digits(
+    key: str, name: str, expected: bool
+) -> None:
+    """Index-fund names glue the index size to the word ('Nifty50'), so a letter-digit edge
+    is a word break; a digit-digit edge is not, so 'nifty50' still skips 'Nifty500'."""
+    holding = SimpleNamespace(symbol="X", name=name)
+
+    assert rebalancing_service._tag_matches(key, holding) is expected  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("asset_class", "targets", "winner"),
+    [
+        # Each case lists the less specific target first, so "first wins a tie" can't mask it.
+        pytest.param(
+            "indian_equity", [("tag", "nifty"), ("instrument", "niftybees")], 1, id="instrument>tag"
+        ),
+        pytest.param(
+            "indian_equity", [("asset_class", "indian_equity"), ("tag", "nifty")], 1, id="tag>class"
+        ),
+        pytest.param(
+            "us_etf", [("asset_class", "us_equity"), ("asset_class", "us_etf")], 1, id="class>us"
+        ),
+        pytest.param(
+            "us_etf", [("asset_class", "equity"), ("asset_class", "us_equity")], 1, id="us>equity"
+        ),
+        pytest.param(
+            "bond", [("asset_class", "debt"), ("asset_class", "bond")], 1, id="class>debt"
+        ),
+        pytest.param("indian_equity", [("tag", "gold"), ("tag", "nippon")], 0, id="tie:first"),
+        pytest.param("indian_equity", [("tag", "nippon"), ("tag", "gold")], 0, id="tie:order"),
+        pytest.param("gold", [("asset_class", "equity")], None, id="unclaimed"),
+    ],
+)
+def test_each_holding_goes_to_its_most_specific_target(
+    asset_class: str, targets: list[tuple[str, str]], winner: int | None
+) -> None:
+    """Precedence: instrument, tag, exact class, the us_equity group, then equity/debt; on a
+    tie the first listed target wins. The buckets the user sees depend on this order."""
+    holding = SimpleNamespace(
+        symbol="NIFTYBEES",
+        name="Nippon India Gold Nifty BeES",
+        instrument_id=7,
+        asset_class=asset_class,
+    )
+    built = [
+        SimpleNamespace(id=i, target_type=t_type, target_key=key)
+        for i, (t_type, key) in enumerate(targets)
+    ]
+
+    assigned = rebalancing_service.assign_holdings_to_targets([holding], built)  # type: ignore[list-item]
+
+    owners = [target_id for target_id, held in assigned.items() if held]
+    assert owners == ([] if winner is None else [winner])
+
+
+@pytest.mark.parametrize("mode", ["inflow_only", "full_rebalance"])
+def test_plan_refuses_targets_that_do_not_sum_to_100_percent(
+    session: Session, test_user: User, test_account: InvestmentAccount, mode: str
+) -> None:
+    """With targets at 40% there is nowhere honest for the rest to go: the full rebalance sold
+    Rs 40k of equity and routed the proceeds straight back into equity. evaluate still reports
+    drift; only the plan needs a complete set."""
+    today = clock.today()
+    _target(session, test_user, "indian_equity", 4000)
+    _hold(
+        session, test_user, test_account, symbol="EQ", name="Equity Fund",
+        asset_class="indian_equity", units="800", nav="100", cost_per_unit="90",
+        bought_on=today - timedelta(days=800),
+    )  # fmt: skip
+
+    ev = rebalancing_service.evaluate_rebalancing(session, user_id=test_user.id, as_of=today)
+    assert ev.buckets[0].action == "sell"
+
+    with pytest.raises(HTTPException) as exc:
+        rebalancing_service.plan_rebalancing(
+            session, user_id=test_user.id, mode=mode, inflow_paise=100_000, as_of=today
+        )
+
+    assert exc.value.status_code == 422
+    assert "100" in exc.value.detail
+
+
+def _buy(
+    session: Session,
+    acc: InvestmentAccount,
+    inst: Instrument,
+    day: date,
+    kind: str,
+    units: str,
+    amount_paise: int,
+    fx: str = "1",
+) -> None:
+    session.add(
+        InvestmentTransaction(
+            user_id=acc.user_id,
+            account_id=acc.id,
+            instrument_id=inst.id,
+            date=day,
+            transaction_type=kind,
+            units=Decimal(units),
+            price_per_unit_native=None,
+            amount_native_paise=amount_paise,
+            fx_rate_to_inr=Decimal(fx),
+        )
+    )
+    session.flush()
+
+
+def test_usd_top_up_units_use_the_inr_price(
+    session: Session, test_user: User, test_account: InvestmentAccount
+) -> None:
+    """A top-up of Rs 16,000 into a $100 share at 84 buys 16,000 / 8,400 units. It used to
+    divide the INR amount by the dollar price and order 84 times too many."""
+    as_of = date(2026, 3, 10)
+    session.add(
+        FxRateQuote(
+            date=date(2026, 3, 9), from_currency="USD", to_currency="INR",
+            rate=Decimal("84"), source="t",
+        )
+    )  # fmt: skip
+    _target(session, test_user, "us_equity", 5000)
+    _target(session, test_user, "indian_equity", 5000)
+    aapl = Instrument(
+        user_id=test_user.id, symbol="AAPL", name="Apple", asset_class="us_equity",
+        currency="USD", exchange="NASDAQ",
+    )  # fmt: skip
+    infy = Instrument(
+        user_id=test_user.id, symbol="INFY", name="Infosys", asset_class="indian_equity",
+        currency="INR", exchange="NSE",
+    )  # fmt: skip
+    session.add_all([aapl, infy])
+    session.flush()
+    _buy(session, test_account, aapl, date(2026, 1, 5), "buy", "10", 100_000, fx="84")  # $100 each
+    _buy(session, test_account, infy, date(2026, 1, 5), "buy", "100", 10_000_000)  # Rs 1,000 each
+
+    plan = rebalancing_service.plan_rebalancing(
+        session, user_id=test_user.id, mode="inflow_only", inflow_paise=1_600_000, as_of=as_of
+    )
+
+    [order] = [o for o in plan.recommended_orders if o.symbol == "AAPL"]
+    assert order.action == "buy"
+    assert order.amount_paise == 1_600_000
+    assert order.current_nav == Decimal(100)  # still the native price, for display
+    assert order.units == Decimal("1.90476190")
+
+
+def test_unvalued_holding_gets_an_order_without_units_or_price(
+    session: Session, test_user: User, test_account: InvestmentAccount
+) -> None:
+    """Free units and no price anywhere: the book has no value, so the order carries no units
+    and no price instead of a 1.0 price."""
+    as_of = date(2026, 3, 10)
+    _target(session, test_user, "indian_mf", 5000)
+    _target(session, test_user, "indian_equity", 5000)
+    free = Instrument(
+        user_id=test_user.id, symbol="FREE", name="Free Fund", asset_class="indian_mf",
+        currency="INR", exchange="MFCentral",
+    )  # fmt: skip
+    infy = Instrument(
+        user_id=test_user.id, symbol="INFY", name="Infosys", asset_class="indian_equity",
+        currency="INR", exchange="NSE",
+    )  # fmt: skip
+    session.add_all([free, infy])
+    session.flush()
+    _buy(session, test_account, free, date(2026, 1, 5), "bonus", "5", 0)
+    _buy(session, test_account, infy, date(2026, 1, 5), "buy", "100", 10_000_000)
+
+    plan = rebalancing_service.plan_rebalancing(
+        session, user_id=test_user.id, mode="inflow_only", inflow_paise=1_000_000, as_of=as_of
+    )
+
+    [order] = [o for o in plan.recommended_orders if o.symbol == "FREE"]
+    assert order.instrument_id == free.id
+    assert order.amount_paise > 0
+    assert order.units is None
+    assert order.current_nav is None
+
+
+def test_rebalancing_ignores_a_buy_dated_after_the_valuation_day(
+    session: Session, test_user: User, test_account: InvestmentAccount
+) -> None:
+    """A buy dated tomorrow is not a lot yet: holdings, the chart and net worth leave it out
+    (ADR-0022 rule 7), so the sell plan cannot pick it either."""
+    as_of = date(2026, 3, 10)
+    _target(session, test_user, "indian_equity", 5000)
+    _target(session, test_user, "gold", 5000)
+    infy = Instrument(
+        user_id=test_user.id, symbol="INFY", name="Infosys", asset_class="indian_equity",
+        currency="INR", exchange="NSE",
+    )  # fmt: skip
+    gold = Instrument(
+        user_id=test_user.id, symbol="GOLD", name="Gold", asset_class="gold",
+        currency="INR", exchange="MFCentral",
+    )  # fmt: skip
+    session.add_all([infy, gold])
+    session.flush()
+    _buy(session, test_account, infy, date(2026, 1, 5), "buy", "100", 10_000_000)
+    _buy(session, test_account, infy, date(2026, 3, 11), "buy", "100", 10_000_000)  # tomorrow
+    _buy(session, test_account, gold, date(2026, 1, 5), "buy", "10", 1_000_000)
+
+    lots, _ = holdings_service.get_open_lots_by_instrument(
+        session, user_id=test_user.id, as_of=as_of
+    )
+    assert [lot.units for lot in lots[infy.id]] == [Decimal(100)]
+
+    plan = rebalancing_service.plan_rebalancing(
+        session, user_id=test_user.id, mode="full_rebalance", inflow_paise=0, as_of=as_of
+    )
+
+    sold = [r for r in plan.lot_sell_recommendations if r.symbol == "INFY"]
+    assert sold
+    assert all(r.acquired_on <= as_of for r in sold)
+    assert sum(r.units for r in sold) <= Decimal(100)

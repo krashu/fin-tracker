@@ -579,8 +579,10 @@ def build_demo_card_bills(
 # an instrument created today (every guest sandbox) shows SIPs running up to now.
 #
 # ``amount``/``fee`` are native paise (cents for a USD instrument); ``units``/``price``
-# are exact-decimal strings (parsed losslessly to Decimal). ``current_nav`` is set so
-# holdings show value/P&L and the donut has slices. A couple of txns carry a ``note``
+# are exact-decimal strings (parsed losslessly to Decimal). ``current_nav`` appears only on a
+# hand-priced instrument (the fixed deposit), as its seeded valuation. A market-mode
+# instrument has none: the seed writes no price for it, so offline holdings show it at its trade
+# price and the price sync supplies real closes (ADR-0022). A couple of txns carry a ``note``
 # (InvestmentTransaction also has the column).
 #
 # ``currency`` defaults to INR. A USD instrument's txns each carry ``fx``, the
@@ -593,11 +595,12 @@ def build_demo_card_bills(
 # The equities trade in more than one lot and sell part of a position, so FIFO
 # (ADR-0015) books realised lots on both an INR and a USD instrument.
 #
-# ``isin`` is optional and only present where a price source needs it: it is the ONLY
-# key AMFI NAVAll is matched on, so an ``indian_mf`` without one is a permanent
-# refresh-navs dead-end ("no ISIN — cannot match AMFI NAVAll"). Equities need none —
-# they price off symbol + exchange via Yahoo — and the hand-priced classes
-# (fd / bond / nps / gold / other) have no auto source at all, by design.
+# ``isin`` is optional and only present where a price source needs it: it is the key
+# AMFI NAVAll is matched on, so an ``indian_mf`` without one (and without an AMFI scheme
+# code) never gets a synced price (``price_key_for`` yields no key). Equities need none —
+# they price off symbol + exchange via Yahoo, and so does ``gold`` on NSE/BSE (GOLDBEES) —
+# while the hand-priced classes (fd / bond / nps / other) have no auto source at all,
+# by design.
 def _monthly_sips(first: date_t, rupees: int, navs: tuple[str, ...]) -> list[dict[str, Any]]:
     """Monthly SIPs of ``rupees`` from ``first``, one per NAV in ``navs``. Units are
     the fund's allotment rounded to 3 decimals, as AMCs do, so ``amount`` is what was
@@ -624,7 +627,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "name": "Infosys Ltd",
         "asset_class": "indian_equity",
         "exchange": "NSE",
-        "current_nav": "1650",
         "txns": [
             {
                 "date": "2025-08-12",
@@ -652,12 +654,11 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "name": "Parag Parikh Flexi Cap Fund",
         "asset_class": "indian_mf",
         "exchange": "MFCentral",
-        # Real ISIN, so `refresh-navs` actually repositions this row off live AMFI data.
+        # Real ISIN, so the price sync can value this row off live AMFI data.
         # Direct-Plan-Growth (the Regular twin is INF879O01019) — a self-directed tracker's
         # default. AMFI lists both plans' IDCW variants under their own ISINs, so this pins
         # plan + option, not just the fund.
         "isin": "INF879O01027",
-        "current_nav": "94.2",
         "txns": _monthly_sips(
             date_t(2025, 9, 5),
             5000,
@@ -686,7 +687,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "exchange": "MFCentral",
         # Direct-Plan-Growth, checked against AMFI NAVAll (scheme code 120716).
         "isin": "INF789F01XA0",
-        "current_nav": "178.19",
         "txns": _monthly_sips(
             date_t(2025, 9, 10),
             10000,
@@ -713,7 +713,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "name": "HDFC Bank Ltd",
         "asset_class": "indian_equity",
         "exchange": "NSE",
-        "current_nav": "1005",
         "txns": [
             {
                 "date": "2025-10-14",
@@ -758,7 +757,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "asset_class": "us_equity",
         "exchange": "NASDAQ",
         "currency": "USD",
-        "current_nav": "272.40",
         "txns": [
             {
                 "date": "2025-10-06",
@@ -809,7 +807,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "asset_class": "us_etf",
         "exchange": "NYSE",
         "currency": "USD",
-        "current_nav": "668.10",
         "txns": [
             {
                 "date": "2025-11-10",
@@ -851,7 +848,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "name": "Nippon India Gold BeES",
         "asset_class": "gold",
         "exchange": "NSE",
-        "current_nav": "68",
         "txns": [
             {
                 "date": "2025-10-05",
@@ -869,7 +865,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "asset_class": "us_etf",
         "exchange": "NASDAQ",
         "currency": "USD",
-        "current_nav": "520.40",
         "txns": [
             {
                 "date": "2025-11-17",
@@ -912,7 +907,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "asset_class": "us_equity",
         "exchange": "NASDAQ",
         "currency": "USD",
-        "current_nav": "142.50",
         "txns": [
             {
                 "date": "2025-10-20",
@@ -948,7 +942,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "asset_class": "us_equity",
         "exchange": "NASDAQ",
         "currency": "USD",
-        "current_nav": "435.00",
         "txns": [
             {
                 "date": "2025-11-24",
@@ -975,7 +968,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "asset_class": "us_equity",
         "exchange": "NASDAQ",
         "currency": "USD",
-        "current_nav": "188.00",
         "txns": [
             {
                 "date": "2025-12-15",
@@ -1002,7 +994,6 @@ INSTRUMENTS: list[dict[str, Any]] = [
         "exchange": "MFCentral",
         # Direct-Plan-Growth (INF769K01DM9, AMFI 135781)
         "isin": "INF769K01DM9",
-        "current_nav": "48.60",
         "txns": [
             {
                 "date": "2025-12-20",

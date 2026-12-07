@@ -7,19 +7,20 @@ model). ``(symbol, currency)`` is the dedup key — the broker ticker / scheme h
 unique per user via the partial index, so the same ticker can exist once as an INR holding
 and once as a USD holding (a cross-listed name) without colliding, and soft-delete +
 re-create still works (mirrors the accounts / categories pattern). ``isin`` (12-char ISO
-6166) and ``amfi_code`` are optional identity keys used to match a holding to its NAV/price
-(AMFI NAVAll for MFs, equity quotes) — nullable, captured at import.
+6166) is an optional identity key used to match a holding to its price (AMFI NAVAll for
+MFs) — nullable. ``amfi_code`` is the other, an AMFI scheme code that ``price_key_for`` falls
+back to for a fund without an ISIN; nothing in the app writes it today.
 
-``current_nav`` is the latest price in native currency. **``nav_updated_at`` is the
-VALUATION DATE — the date that price is effective for — on every write path**, with no
-polymorphic escape hatch: the auto snapshot (AMFI / Yahoo, PRD §F7/§F9) writes the
-source's NAV date, and the manual POST / PATCH writes the client's ``nav_as_of``
+``current_nav`` is the user's own manual valuation, in native currency. No price feed writes
+it: the daily sync fills the shared price store instead (ADR-0022). **``nav_updated_at`` is
+the VALUATION DATE — the date that price is effective for — on every write path**, with no
+polymorphic escape hatch: the manual POST / PATCH writes the client's ``nav_as_of``
 (defaulting to today). This module owns that sentence; every other site restates it by
-reference. It matters because all three readers — the holdings age, the portfolio
-staleness flag, and ``_source_is_newer``'s never-regress guard — subtract it from a date
-and present the result as "how old is this valuation". A write-time stamp made those
-readers lie about exactly the hand-priced holdings (``fd`` / ``bond`` / ``nps`` /
-``gold`` / ``other``) that no refresh can ever correct.
+reference. It matters because both readers — the holdings age and the portfolio
+staleness flag — subtract it from a date and present the result as "how old is this
+valuation". A write-time stamp made those readers lie about exactly the hand-priced
+holdings (``fd`` / ``bond`` / ``nps`` / ``other``, ``gold`` off NSE/BSE) that no refresh can
+ever correct.
 
 It is stored **naive UTC** whichever path writes it (ADR-0001 rule 5): an aware bind is
 assignment-cast through the Postgres server's ``TimeZone``, which on a negative-offset
@@ -45,6 +46,7 @@ from decimal import Decimal
 from typing import Literal, get_args
 
 from sqlalchemy import CheckConstraint, Enum, ForeignKey, Index, String, text
+from sqlalchemy.engine.default import DefaultExecutionContext
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.account import CurrencyStr
@@ -67,23 +69,26 @@ AssetClassStr = Literal[
 # (through :func:`class_currencies`), which sends the rule to the frontend.
 USD_ASSET_CLASSES: tuple[AssetClassStr, ...] = ("us_equity", "us_etf")
 INR_ASSET_CLASSES: tuple[AssetClassStr, ...] = ("indian_equity", "indian_mf", "nps")
-# Classes priced via an automated feed (AMFI for MFs, Yahoo quote for equities/ETFs;
-# fd/bond/nps/gold/other are manually priced by the user).
-PRICE_FEED_ASSET_CLASSES: tuple[AssetClassStr, ...] = (
-    "indian_equity",
-    "indian_mf",
-    "us_equity",
-    "us_etf",
-)
+PricingModeStr = Literal["market", "manual"]
 
 
-def supports_price_feed(asset_class: str, exchange: str | None = None) -> bool:
-    """Whether an asset class or exchange-traded instrument has an automated price
-    feed source (AMFI or Yahoo quote).
+def class_has_feed(asset_class: str, exchange: str) -> bool:
+    """Whether an automated price feed exists for ``asset_class`` traded on ``exchange``
+    (ADR-0022 rule 2). Mutual funds and the US classes have one on any exchange; shares and
+    ``gold`` (the NSE/BSE gold ETFs) only on NSE or BSE; ``fd``, ``bond``, ``nps`` and
+    ``other`` never. Lives here, not in a service, because the ``pricing_mode`` column
+    default needs it and models must not import services.
     """
-    if exchange in ("NSE", "BSE", "NASDAQ", "NYSE"):
+    if asset_class in ("indian_mf", "us_equity", "us_etf"):
         return True
-    return asset_class in PRICE_FEED_ASSET_CLASSES
+    if asset_class in ("indian_equity", "gold"):
+        return exchange in ("NSE", "BSE")
+    return False
+
+
+def default_pricing_mode(asset_class: str, exchange: str) -> PricingModeStr:
+    """``market`` when the class has a feed on this exchange, else ``manual`` (ADR-0022 rule 3)."""
+    return "market" if class_has_feed(asset_class, exchange) else "manual"
 
 
 def class_currencies(asset_class: AssetClassStr) -> tuple[CurrencyStr, ...]:
@@ -103,6 +108,14 @@ _USD_ONLY = f"asset_class NOT IN ({_in_list(USD_ASSET_CLASSES)}) OR currency = '
 _INR_ONLY = f"asset_class NOT IN ({_in_list(INR_ASSET_CLASSES)}) OR currency = 'INR'"
 
 ExchangeStr = Literal["NSE", "BSE", "MFCentral", "NASDAQ", "NYSE", "OTHER"]
+
+
+def _routing_pricing_mode(context: DefaultExecutionContext) -> PricingModeStr:
+    """Column default for ``Instrument.pricing_mode``: the routing default for the row's own
+    class and exchange. A plain ``default="market"`` would mark a new FD as market-priced, and
+    every ORM insert that omits the mode (importer, demo seed, fixtures) goes through here."""
+    params = context.get_current_parameters()
+    return default_pricing_mode(params["asset_class"], params["exchange"])
 
 
 class Instrument(Base, TimestampMixin):
@@ -156,6 +169,19 @@ class Instrument(Base, TimestampMixin):
             create_constraint=True,
             validate_strings=True,
         )
+    )
+    # ADR-0022 rule 3. The Python default is the routing default; the server default covers
+    # raw SQL inserts, which can only be safe as ``manual``.
+    pricing_mode: Mapped[PricingModeStr] = mapped_column(
+        Enum(
+            *get_args(PricingModeStr),
+            name="pricing_mode",
+            native_enum=False,
+            create_constraint=True,
+            validate_strings=True,
+        ),
+        default=_routing_pricing_mode,
+        server_default="manual",
     )
     current_nav: Mapped[Decimal | None] = mapped_column(PriceNative(), nullable=True)
     nav_updated_at: Mapped[datetime | None] = mapped_column(default=None)

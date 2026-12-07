@@ -36,6 +36,8 @@ from app.core.demo_data import (
 from app.models import (
     Account,
     AllocationTarget,
+    Base,
+    Benchmark,
     Category,
     FxRateQuote,
     Instrument,
@@ -46,7 +48,6 @@ from app.models import (
     MerchantTagMap,
     PeerContact,
     PeerEntry,
-    PortfolioDailySnapshot,
     RealisedLot,
     Transaction,
     User,
@@ -56,7 +57,6 @@ from app.services.category_service import (
     INVESTMENT_TRANSFER_CATEGORY_NAME,
 )
 from app.services.demo_seed import seed_demo_data
-from app.services.fx_service import latest_rate
 from app.services.holdings_service import compute_holdings
 from app.services.merchant_labels import LABEL_PREFILL_MIN
 from app.services.provisioning import provision_default_categories
@@ -69,6 +69,7 @@ from app.services.reconciliation_service import (
     pair_existing_rows,
 )
 from app.services.refund_link import refund_link_problem
+from tests.owned_tables import GLOBAL_TABLES
 
 # Fixed anchor so the generated dataset (and its expected counts) is
 # deterministic regardless of when the suite runs. Day 20 is comfortably mid-
@@ -733,21 +734,42 @@ def test_partial_sells_book_fifo_lots_in_both_currencies(
     assert lots_by_symbol["AAPL"] == 2  # 3 units from the first buy, 1 from the second
 
 
-def test_seed_writes_fx_rates(session: Session, seeded_user: User) -> None:
-    """Demo seed populates fx_rates for today and demo USD transactions, so USD holdings
-    value in INR and have %Alloc and XIRR computed in demo mode."""
-    seed_demo_data(session, user_id=seeded_user.id)
+def test_seed_writes_no_fx_rates(session: Session, seeded_user: User) -> None:
+    """``fx_rates`` is global, so a made-up demo rate there would stand in for the real one
+    (ADR-0016 rule 2). Compared before and after, not against zero."""
+    before = session.scalar(select(func.count()).select_from(FxRateQuote))
 
-    assert session.scalar(select(func.count()).select_from(FxRateQuote)) > 0
-    usd_rate = latest_rate(session)
-    assert usd_rate is not None
-    usd = [
-        h
-        for h in compute_holdings(session, user_id=seeded_user.id, usd_inr_rate=usd_rate)
-        if h.currency == "USD"
-    ]
-    assert {h.symbol for h in usd} == {spec["symbol"] for spec in _usd_specs()}
-    assert all(h.current_value_inr_paise is not None for h in usd)
+    seed_demo_data(session, user_id=seeded_user.id)
+    session.flush()
+
+    assert session.scalar(select(func.count()).select_from(FxRateQuote)) == before
+
+
+def test_seed_writes_no_global_rows(session: Session, seeded_user: User) -> None:
+    """The demo account and guest sandboxes share the database with real users, so the seed
+    must not write to any table without an owner (ADR-0003): a made-up benchmark NAV there
+    would stand in for the real one. Counts are compared before and after, not against
+    zero, because the baseline migration seeds ``benchmarks``."""
+
+    def counts() -> dict[str, int]:
+        return {
+            name: session.scalar(select(func.count()).select_from(Base.metadata.tables[name])) or 0
+            for name in sorted(GLOBAL_TABLES)
+        }
+
+    # The test database is built from the models, not migrations, so add the Nifty 50 row
+    # the baseline would have seeded: the NAV writer this guards against needs it.
+    if session.scalar(select(Benchmark).where(Benchmark.amfi_code == "120716")) is None:
+        session.add(
+            Benchmark(name="Nifty 50", kind="index_fund", amfi_code="120716", currency="INR")
+        )
+        session.commit()
+    before = counts()
+
+    seed_demo_data(session, user_id=seeded_user.id)
+    session.flush()
+
+    assert counts() == before
 
 
 def test_usd_holdings_value_in_inr_once_a_rate_is_cached(
@@ -766,7 +788,7 @@ def test_usd_holdings_value_in_inr_once_a_rate_is_cached(
 
     seed_demo_data(session, user_id=seeded_user.id)
 
-    holdings = compute_holdings(session, user_id=seeded_user.id, usd_inr_rate=latest_rate(session))
+    holdings = compute_holdings(session, user_id=seeded_user.id)
     usd = [h for h in holdings if h.currency == "USD"]
     assert usd
     assert all(h.current_value_inr_paise is not None for h in usd)
@@ -1002,8 +1024,8 @@ def test_seed_fractional_us_tech_stocks_and_etfs(session: Session, seeded_user: 
     assert nvda_lot.units == Decimal("1.25")
 
 
-def test_seed_peer_ledger_and_portfolio_snapshots(session: Session, seeded_user: User) -> None:
-    """Khatabook peer entries and daily snapshots are seeded."""
+def test_seed_peer_ledger(session: Session, seeded_user: User) -> None:
+    """Khatabook peer entries are seeded."""
     seed_demo_data(session, user_id=seeded_user.id)
 
     contacts = session.scalars(
@@ -1015,12 +1037,64 @@ def test_seed_peer_ledger_and_portfolio_snapshots(session: Session, seeded_user:
     assert len(entries) == 2
     assert {e.direction for e in entries} == {"you_gave", "you_got"}
 
-    # Daily snapshots pre-warmed
-    snapshots = session.scalars(
-        select(PortfolioDailySnapshot).where(
-            PortfolioDailySnapshot.user_id == seeded_user.id,
-            PortfolioDailySnapshot.scope_type == "all",
-        )
-    ).all()
-    assert len(snapshots) > 0
-    assert all(s.portfolio_value_paise > 0 for s in snapshots)
+
+def test_seed_writes_no_valuation_on_a_market_instrument(
+    session: Session, seeded_user: User
+) -> None:
+    """A market-mode demo instrument carries no made-up "today" NAV (ADR-0022): offline it is
+    valued at its trade price, and the price sync supplies the real close. Only the hand-priced
+    fixed deposit keeps a seeded valuation, dated the seed day."""
+    seed_demo_data(session, user_id=seeded_user.id)
+
+    rows = session.scalars(select(Instrument)).all()
+    market = [i for i in rows if i.pricing_mode == "market"]
+    manual = [i for i in rows if i.pricing_mode == "manual"]
+    assert market
+    assert [(i.current_nav, i.nav_updated_at) for i in market] == [(None, None)] * len(market)
+    assert [i.symbol for i in manual] == ["HDFC-FD-01"]
+    assert manual[0].current_nav == Decimal(100)
+    assert manual[0].nav_updated_at == clock.as_valuation_stamp(_ANCHOR)
+
+
+def test_offline_demo_values_market_instruments_at_their_trade_price(
+    session: Session, seeded_user: User
+) -> None:
+    seed_demo_data(session, user_id=seeded_user.id)
+
+    by_symbol = {h.symbol: h for h in compute_holdings(session, user_id=seeded_user.id)}
+    assert by_symbol["INFY"].price_source == "trade"
+    assert by_symbol["INFY"].nav_staleness_days is None
+    assert by_symbol["HDFC-FD-01"].price_source == "manual"
+
+
+def test_reseed_clears_a_valuation_left_on_a_market_instrument(
+    session: Session, seeded_user: User
+) -> None:
+    """A demo database seeded before this rule still has a NAV on every market instrument."""
+    seed_demo_data(session, user_id=seeded_user.id)
+    infy = session.scalars(select(Instrument).where(Instrument.symbol == "INFY")).one()
+    infy.current_nav = Decimal("1650")
+    infy.nav_updated_at = clock.as_valuation_stamp(_ANCHOR - timedelta(days=30))
+    session.commit()
+
+    seed_demo_data(session, user_id=seeded_user.id)
+    session.commit()
+
+    session.refresh(infy)
+    assert (infy.current_nav, infy.nav_updated_at) == (None, None)
+
+
+def test_reseed_keeps_the_first_seed_date_of_a_manual_valuation(
+    session: Session, seeded_user: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-stamping the date each boot would move the whole gain onto the newest chart day."""
+    seed_demo_data(session, user_id=seeded_user.id)
+    session.commit()
+    monkeypatch.setattr(clock, "today", lambda: _ANCHOR + timedelta(days=3))
+
+    seed_demo_data(session, user_id=seeded_user.id)
+    session.commit()
+
+    fd = session.scalars(select(Instrument).where(Instrument.symbol == "HDFC-FD-01")).one()
+    assert fd.current_nav == Decimal(100)
+    assert fd.nav_updated_at == clock.as_valuation_stamp(_ANCHOR)

@@ -41,25 +41,24 @@ ADR contract:
   composite unique is Postgres-portability insurance (composite FK
   targets need a composite unique index on Postgres, not just a PK).
   Declared as ``Index(..., unique=True)`` rather than
-  ``UniqueConstraint(...)`` so the migration can create it standalone
-  before the batch FK swap — see migration 0005 docstring.
+  ``UniqueConstraint(...)`` so the migration could create it standalone
+  before the batch FK swap.
 * ``fk_transactions_transfer_pair_same_user`` — composite FK
   ``(transfer_pair_id, user_id) → (id, user_id)``. Guarantees any
   non-null ``transfer_pair_id`` points at a row with matching
-  ``user_id``. Replaces the original single-column FK from migration
-  0001; landed in migration 0005.
+  ``user_id``. Replaces the original single-column FK.
 * ``ck_transactions_no_self_pair`` — CHECK ``transfer_pair_id IS NULL
   OR transfer_pair_id != id``. Prevents a row from pairing with
   itself.
 * ``ck_transactions_paired_is_transfer`` — CHECK ``transfer_pair_id IS
   NULL OR transaction_type = 'transfer'`` (ADR-0002 rule 8). A paired row
   is a transfer, so every writer sets the pair and the type in one UPDATE
-  per row (migration 0038).
+  per row.
 * ``ck_transactions_pre_link_category_while_linked`` — CHECK
   ``pre_link_category_id IS NULL OR (transfer_pair_id IS NOT NULL AND category_id IS NULL)``
   (ADR-0002 rule 9). A link moves the row's category aside; a saved category exists only
   while the row is paired and uncategorised, so any category written on a linked leg must
-  clear it in the same UPDATE (migration 0044).
+  clear it in the same UPDATE.
 
 Symmetry (``A.transfer_pair_id = B ⇒ B.transfer_pair_id = A``) and
 exactly-two pairing are NOT DB-enforceable portably (would need
@@ -99,8 +98,7 @@ TransactionTypeStr = Literal["spend", "income", "transfer"]
 TransactionSourceStr = Literal["import", "manual"]
 
 
-# All four origin inputs or none; set inputs imply a stored origin_fingerprint. Mirrored by
-# alembic/versions/0041_portable_origin_inputs.py (which inlines it; migrations import nothing).
+# All four origin inputs or none; set inputs imply a stored origin_fingerprint.
 _ORIGIN_ALL_OR_NONE = (
     "(origin_date IS NULL AND origin_amount_paise IS NULL "
     "AND origin_merchant_normalized IS NULL AND origin_account_id IS NULL) "
@@ -109,8 +107,7 @@ _ORIGIN_ALL_OR_NONE = (
     "AND origin_fingerprint IS NOT NULL)"
 )
 
-# A saved pre-link category exists only on a linked, uncategorised row. Mirrored by
-# alembic/versions/0044_pre_link_category.py (which inlines it; migrations import nothing).
+# A saved pre-link category exists only on a linked, uncategorised row.
 _PRE_LINK_CATEGORY_WHILE_LINKED = (
     "pre_link_category_id IS NULL OR (transfer_pair_id IS NOT NULL AND category_id IS NULL)"
 )
@@ -134,13 +131,10 @@ class Transaction(Base, TimestampMixin):
         ),
         # ADR-0002: composite-unique reference target for the same-user
         # composite FK below. Declared as a unique Index (not a
-        # UniqueConstraint) so the migration can create it as a standalone
-        # CREATE UNIQUE INDEX before the batch FK swap — the standalone
-        # form provides a valid composite-unique target on the OLD
-        # transactions table at copy time, which the batch's self-
-        # referential composite FK validation requires. Functionally
-        # identical to a UniqueConstraint as an FK target on both SQLite
-        # and Postgres.
+        # UniqueConstraint) because the migration that added the FK created
+        # it as a standalone CREATE UNIQUE INDEX before its batch FK swap.
+        # Functionally identical to a UniqueConstraint as an FK target on
+        # both SQLite and Postgres, as long as it exists before the FK.
         Index("uq_transactions_id_user", "id", "user_id", unique=True),
         ForeignKeyConstraint(
             ["transfer_pair_id", "user_id"],
@@ -205,10 +199,8 @@ class Transaction(Base, TimestampMixin):
         Index("ix_transactions_user_account_date", "user_id", "account_id", "date"),
         Index("ix_transactions_user_merchant_normalized", "user_id", "merchant_normalized"),
         Index("ix_transactions_user_category_date", "user_id", "category_id", "date"),
-        # Partial index for the board's newest-confirmed-rows lookup. WHERE
-        # predicate mirrors alembic/versions/0004_add_transaction_confirmed_at.py;
-        # keep in sync — test_migration_parity does NOT verify partial-index
-        # WHERE clauses.
+        # Partial index for the board's newest-confirmed-rows lookup.
+        # test_migration_parity compares its WHERE clause with the migration's.
         Index(
             "ix_transactions_user_confirmed_date",
             "user_id",
@@ -234,7 +226,7 @@ class Transaction(Base, TimestampMixin):
         )
     )
     merchant_raw: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    # 512 to match merchant_raw's cap (migration 0020). normalize_merchant can lengthen
+    # 512 to match merchant_raw's cap. normalize_merchant can lengthen
     # text, so every write boundary refuses a merchant that normalizes past this width
     # rather than truncating it (ADR-0006 rule 3b; services.merchant.MERCHANT_MAX_CHARS).
     # SQLite ignores the cap, so the refusal is the only guard until Postgres.

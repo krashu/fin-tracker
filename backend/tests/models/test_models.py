@@ -904,6 +904,46 @@ def test_unpinned_asset_classes_take_either_currency(session: Session, asset_cla
     session.flush()
 
 
+@pytest.mark.parametrize(
+    ("asset_class", "exchange", "expected"),
+    [
+        ("indian_mf", "MFCentral", "market"),
+        ("indian_equity", "NSE", "market"),
+        ("indian_equity", "OTHER", "manual"),
+        ("fd", "OTHER", "manual"),
+    ],
+)
+def test_pricing_mode_defaults_from_the_routing_rule(
+    session: Session, asset_class: str, exchange: str, expected: str
+) -> None:
+    """ADR-0022 rule 3: an ORM insert that omits the mode gets the class's routing default,
+    not one constant, so the importer, the demo seed and fixtures stay correct untouched."""
+    u = _make_user(session)
+    inst = Instrument(
+        user_id=u.id, symbol="X", name="X", asset_class=asset_class, exchange=exchange
+    )
+    session.add(inst)
+    session.flush()
+
+    assert inst.pricing_mode == expected
+
+
+def test_explicit_pricing_mode_beats_the_default(session: Session) -> None:
+    u = _make_user(session)
+    inst = Instrument(
+        user_id=u.id,
+        symbol="X",
+        name="X",
+        asset_class="indian_mf",
+        exchange="MFCentral",
+        pricing_mode="manual",
+    )
+    session.add(inst)
+    session.flush()
+
+    assert inst.pricing_mode == "manual"
+
+
 def test_peer_contact_cross_user_fk_rejected(session: Session) -> None:
     """ADR-0017 / ADR-0003 rule 10: composite FK forbids linking peer entries across users."""
     u1 = _make_user(session, email="p1@example.com")

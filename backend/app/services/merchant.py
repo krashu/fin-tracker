@@ -22,7 +22,8 @@ them, silently:
   ``uq_merchant_tag_map_user_merchant_category`` is ``(user_id, merchant_normalized,
   category_id)`` and the label map's is ``(user_id, merchant_normalized, label_id)``;
 * ``merchant_alias.pattern`` and ``.canonical`` (unique on ``(user_id, pattern)``);
-* the seeded alias rows (``provisioning._MERCHANT_DICTIONARY`` and migration 0032's literal).
+* the seeded alias rows (``provisioning._MERCHANT_DICTIONARY`` and the baseline
+  migration's literal).
 
 F3's planned extension (regex stripping of RRNs, auth codes, date / reference
 suffixes) is exactly such a change. It is therefore NOT a code edit but a
@@ -30,12 +31,14 @@ suffixes) is exactly such a change. It is therefore NOT a code edit but a
 change is a controlled backfill rather than silent corruption. NFC (ADR-0006 rule 3) shipped
 without a recompute under rule 18's one-time exception; every further change is a recompute.
 
-The procedure is ADR-0006 rules 18-21, with
-``alembic/versions/0025_fingerprint_separator_and_occurrence.py`` as the reference
-implementation. Read it before touching this function. Rule 19: the migration inlines
-the hash and never imports ``app.*``. Rule 20, the trap: RRN stripping will COLLAPSE two
-old keys onto one new key, and the unique keys above would then collide, so the
-backfill must MERGE the rows (sum ``hit_count``, max ``last_used``, OR ``pinned``,
+The procedure is ADR-0006 rules 18-21, with the deleted revision 0025 as the reference
+implementation; get it from history by path with
+``git log -1 --format=%h --diff-filter=D -- <path>`` and ``git show <hash>^:<path>``, where
+``<path>`` is ``backend/alembic/versions/0025_fingerprint_separator_and_occurrence.py``.
+Read it before touching this function. Rule 19: the
+migration inlines the hash and never imports ``app.*``. Rule 20, the trap: RRN stripping
+will COLLAPSE two old keys onto one new key, and the unique keys above would then collide,
+so the backfill must MERGE the rows (sum ``hit_count``, max ``last_used``, OR ``pinned``,
 delete the loser) -- a naive ``UPDATE`` raises IntegrityError and ``UPDATE OR IGNORE``
 silently discards the user's learned history.
 

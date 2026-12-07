@@ -22,7 +22,7 @@ explicitly.
 Carries ``TimestampMixin`` (``created_at`` / ``updated_at``) like every other
 model — no pure-join-table exemption. ``set_labels_on_transaction`` inserts these
 rows *without* the timestamp columns, so both rely on the DB ``server_default``
-(migration 0021 must stamp ``server_default=now()`` on them — ``TimestampMixin``
+(the migration must stamp ``server_default=now()`` on them — ``TimestampMixin``
 has no Python-side default).
 """
 
@@ -55,7 +55,7 @@ class TransactionLabel(Base, TimestampMixin):
     )
 
     # Composite PK (transaction_id, label_id) — one link per (txn, label). Named
-    # pk_transaction_labels by the base naming convention, matching migration 0021.
+    # pk_transaction_labels by the base naming convention, matching the migration.
     transaction_id: Mapped[int] = mapped_column(primary_key=True)
     label_id: Mapped[int] = mapped_column(primary_key=True)
     # Non-Optional → NOT NULL: a nullable member would make the composite FK

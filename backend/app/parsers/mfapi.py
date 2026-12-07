@@ -1,7 +1,7 @@
-"""mfapi.in NAV-history parser (PRD §F8 view 5 — benchmark backfill).
+"""mfapi.in NAV-history parser (ADR-0022 price sync).
 
 Pure: ``bytes`` → ``list[MfApiNavRow]`` + per-row skip warnings. No DB, no logging,
-no network — the caller (``benchmark_service``) fetches the JSON and owns I/O.
+no network — the caller (``MfApiProvider``) fetches the JSON and owns I/O.
 
 mfapi serves one mutual fund's full NAV history at ``api.mfapi.in/mf/<scheme_code>``::
 
@@ -30,9 +30,14 @@ _NAV_DATE_FORMAT = "%d-%m-%Y"
 class MfApiParseError(ParserError):
     """File-level mfapi failure: not JSON, wrong shape, or zero usable NAV rows.
 
-    The caller (``benchmark_service``) treats it like a fetch failure for that scheme
+    The caller (``MfApiProvider``) treats it like a fetch failure for that scheme
     (its NAV history left untouched), distinct from a per-row skip warning.
     """
+
+
+class MfApiNoData(MfApiParseError):
+    """The body is a JSON object with no non-empty ``data`` list: mfapi's answer for an
+    unknown scheme code, or for a date range that holds no NAV."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,8 +54,10 @@ def parse_mfapi_navs(raw: bytes) -> tuple[list[MfApiNavRow], list[str]]:
     Warnings are ``"mfapi <raw-date>: <reason>"`` (dates/NAVs are public reference data).
 
     Raises:
-        MfApiParseError: the body isn't a JSON object, has no ``data`` list, or yielded
-            no usable rows — the caller treats this as a source failure for the scheme.
+        MfApiNoData: the body is a JSON object with no non-empty ``data`` list (a subclass
+            of ``MfApiParseError``, so existing callers are unaffected).
+        MfApiParseError: the body isn't a JSON object, or yielded no usable rows — the caller
+            treats this as a source failure for the scheme.
     """
     try:
         payload = json.loads(raw)
@@ -60,7 +67,7 @@ def parse_mfapi_navs(raw: bytes) -> tuple[list[MfApiNavRow], list[str]]:
         raise MfApiParseError("mfapi response is not a JSON object")
     data = payload.get("data")
     if not isinstance(data, list) or not data:
-        raise MfApiParseError("mfapi response has no NAV history")
+        raise MfApiNoData("mfapi response has no NAV history")
 
     rows: list[MfApiNavRow] = []
     warnings: list[str] = []

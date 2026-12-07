@@ -7,6 +7,7 @@
  */
 import { PageHeader } from "@/components/shell/page-header";
 import { RefreshPricesButton } from "@/components/refresh-prices-button";
+import { PriceStatusBanner } from "@/components/price-status-banner";
 import { PortfolioDashboardView } from "@/components/investments/portfolio-dashboard-view";
 
 export default function PortfolioPage() {
@@ -17,6 +18,7 @@ export default function PortfolioPage() {
         description="Value, returns (XIRR/TWR), asset allocation drift, and tax-optimized rebalancing."
         actions={<RefreshPricesButton />}
       />
+      <PriceStatusBanner />
       <div className="flex flex-col gap-6">
         <PortfolioDashboardView />
       </div>

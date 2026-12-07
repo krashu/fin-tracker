@@ -1,10 +1,78 @@
 import { http, HttpResponse } from "msw";
 import { beforeEach, describe, expect, it } from "vitest";
-
 import { Overview } from "./overview";
 import { renderWithProviders, screen } from "@/tests/helpers/test-utils";
 import { mockCategories, mockTransactions } from "@/tests/mocks/handlers";
 import { server } from "@/tests/mocks/server";
+import type { HoldingRead } from "@/lib/api/client";
+
+const baseHolding: HoldingRead = {
+  instrument_id: 1,
+  symbol: "INFY",
+  name: "Infosys Ltd",
+  asset_class: "indian_equity",
+  currency: "INR",
+  net_units: "10",
+  avg_cost_native: "1500.00",
+  invested_native_paise: 1500000,
+  current_nav: "1500.00",
+  current_value_native_paise: 1500000,
+  unrealized_pnl_native_paise: 0,
+  invested_inr_paise: 1500000,
+  current_value_inr_paise: 1500000,
+  unrealized_pnl_inr_paise: 0,
+  price_pnl_inr_paise: 0,
+  fx_pnl_inr_paise: 0,
+  nav_staleness_days: null,
+  price_source: "trade",
+  price_as_of: "2026-05-01",
+  pricing_mode: "manual",
+  supports_price_feed: false,
+};
+
+const unvaluedHolding: HoldingRead = {
+  ...baseHolding,
+  instrument_id: 2,
+  symbol: "NOPRICE",
+  current_nav: null,
+  current_value_native_paise: null,
+  unrealized_pnl_native_paise: null,
+  current_value_inr_paise: null,
+  unrealized_pnl_inr_paise: null,
+  price_pnl_inr_paise: null,
+  fx_pnl_inr_paise: null,
+  price_source: null,
+  price_as_of: null,
+};
+
+function useHoldings(holdings: HoldingRead[]) {
+  server.use(
+    http.get("*/api/v1/holdings", () => HttpResponse.json({ holdings })),
+  );
+}
+
+describe("Overview portfolio card", () => {
+  it("counts a trade-priced holding as valued, not as unpriced", async () => {
+    useHoldings([baseHolding]);
+    renderWithProviders(<Overview />);
+
+    expect(
+      await screen.findByText(/1 holding · 1 at last trade price/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/unpriced/)).not.toBeInTheDocument();
+  });
+
+  it("shows a holding with no price source as unpriced and left out", async () => {
+    useHoldings([baseHolding, unvaluedHolding]);
+    renderWithProviders(<Overview />);
+
+    expect(
+      await screen.findByText(
+        /1 holding · 1 at last trade price · 1 unpriced \(left out\)/,
+      ),
+    ).toBeInTheDocument();
+  });
+});
 
 describe("Overview RecentActivity privacy masking", () => {
   beforeEach(() => {

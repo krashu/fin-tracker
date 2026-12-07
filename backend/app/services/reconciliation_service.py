@@ -493,8 +493,8 @@ def _link_from_card(session: Session, *, user_id: UUID, txn: Transaction) -> Non
     path: ``len(candidates) >= 2`` → ``log.info`` with ids only (no PII).
 
     Atomicity: when a single match is found, :func:`pair_existing_rows` mutates both rows'
-    pair, type and category columns inside ``session.begin_nested()``. The composite FK from
-    migration 0005 is immediate; both UPDATEs land in the savepoint, both target rows exist
+    pair, type and category columns inside ``session.begin_nested()``. The composite pair FK
+    is immediate; both UPDATEs land in the savepoint, both target rows exist
     with matching ``user_id``, so there's no order-of-operations issue. The savepoint is
     there for **flush attribution**, not error recovery (see its docstring).
 

@@ -15,11 +15,20 @@ Public surface for importers downstream (import_service, API routes):
   — canonical investment-transaction CSV parser (PRD §F7).
 * :func:`parse_navall` + :class:`AmfiNavRow` / :class:`AmfiParseError` — AMFI NAVAll
   mutual-fund NAV parser (PRD §F7 NAV snapshot).
-* :func:`parse_mfapi_navs` + :class:`MfApiNavRow` / :class:`MfApiParseError` — mfapi.in
-  NAV-history parser (PRD §F8 view 5 benchmark backfill).
+* :func:`parse_mfapi_navs` + :class:`MfApiNavRow` / :class:`MfApiParseError` / :class:`MfApiNoData`
+  — mfapi.in NAV-history parser (PRD §F8 view 5 benchmark backfill).
+* :func:`build_isin_index` + :class:`AmfiIndex` — ISIN / scheme-code lookup over NAVAll rows.
+* :func:`parse_yahoo_chart` + :class:`YahooChart` / :class:`YahooChartParseError` /
+  :class:`YahooChartNotFound` — Yahoo v8 chart parser (ADR-0022 rule 21).
 """
 
-from app.parsers.amfi_navall import AmfiNavRow, AmfiParseError, parse_navall
+from app.parsers.amfi_navall import (
+    AmfiIndex,
+    AmfiNavRow,
+    AmfiParseError,
+    build_isin_index,
+    parse_navall,
+)
 from app.parsers.axis_bank import AxisBank
 from app.parsers.axis_cc import AxisCC
 from app.parsers.base import (
@@ -44,11 +53,18 @@ from app.parsers.investment_csv import (
     parse_investment_csv,
     parse_investment_file,
 )
-from app.parsers.mfapi import MfApiNavRow, MfApiParseError, parse_mfapi_navs
+from app.parsers.mfapi import MfApiNavRow, MfApiNoData, MfApiParseError, parse_mfapi_navs
 from app.parsers.sbi_bank import SbiBank
+from app.parsers.yahoo_chart import (
+    YahooChart,
+    YahooChartNotFound,
+    YahooChartParseError,
+    parse_yahoo_chart,
+)
 
 __all__ = [
     "AccountType",
+    "AmfiIndex",
     "AmfiNavRow",
     "AmfiParseError",
     "AxisBank",
@@ -61,6 +77,7 @@ __all__ = [
     "IciciCC",
     "InvalidPasswordError",
     "MfApiNavRow",
+    "MfApiNoData",
     "MfApiParseError",
     "ParsedInvestmentRow",
     "ParsedStatement",
@@ -72,9 +89,14 @@ __all__ = [
     "StatementSummary",
     "TxnType",
     "UnsupportedFileFormatError",
+    "YahooChart",
+    "YahooChartNotFound",
+    "YahooChartParseError",
+    "build_isin_index",
     "parse_frankfurter_rates",
     "parse_investment_csv",
     "parse_investment_file",
     "parse_mfapi_navs",
     "parse_navall",
+    "parse_yahoo_chart",
 ]

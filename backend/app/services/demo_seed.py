@@ -32,8 +32,6 @@ isn't needed for the core demo.
 
 from __future__ import annotations
 
-import math
-import random
 from collections import Counter
 from datetime import date as date_t
 from datetime import timedelta
@@ -45,7 +43,6 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core import clock
-from app.core.db_errors import insert_skip_existing
 from app.core.demo_data import (
     ACCOUNTS,
     DEMO_ALLOCATION_TARGETS,
@@ -61,11 +58,8 @@ from app.core.log_config import get_logger
 from app.models import (
     Account,
     AllocationTarget,
-    Benchmark,
-    BenchmarkNav,
     Category,
     CurrencyStr,
-    FxRateQuote,
     Instrument,
     InvestmentAccount,
     InvestmentAccountTypeStr,
@@ -77,6 +71,7 @@ from app.models import (
     PeerEntry,
     Transaction,
 )
+from app.models.instrument import default_pricing_mode
 from app.services.category_service import (
     FALLBACK_CATEGORY_NAME,
     get_or_create_investment_transfer_category,
@@ -85,11 +80,8 @@ from app.services.fingerprint import transaction_fingerprint
 from app.services.holdings_service import rebuild_realised_lots
 from app.services.merchant import normalize_merchant
 from app.services.merchant_alias import AliasResolver, load_alias_resolver
-from app.services.nav_snapshot_service import as_valuation_stamp
 from app.services.portfolio_analytics_service import (
-    get_or_compute_portfolio_timeseries,
     invalidate_portfolio_cache,
-    invalidate_portfolio_snapshots,
 )
 from app.services.reconciliation_service import pair_existing_rows
 from app.services.tag_service import should_learn_tag
@@ -137,7 +129,7 @@ def _categories_by_kind(
 ) -> tuple[dict[str, int], dict[str, int]]:
     """(spend_by_name, income_by_name) — lowercase name → id, active only.
 
-    Migrations 0003/0012 seed both sets (incl. "Other") for the demo/v1 user, and
+    The baseline migration seeds both sets (incl. "Other") for the demo/v1 user, and
     the caller only runs on a fresh DB right after migrations, so both maps are
     populated. Raising below if "Other" is missing turns a category-drift bug into
     a loud failure rather than a null-category write.
@@ -150,8 +142,8 @@ def _categories_by_kind(
     fallback = FALLBACK_CATEGORY_NAME.lower()
     if fallback not in spend or fallback not in income:
         raise RuntimeError(
-            "demo seed: default 'Other' category missing — expected migrations "
-            "0003/0012 to seed it for the demo user before seeding runs."
+            "demo seed: default 'Other' category missing — expected the baseline "
+            "migration to seed it for the demo user before seeding runs."
         )
     return spend, income
 
@@ -553,35 +545,13 @@ def seed_demo_data(session: Session, *, user_id: UUID) -> DemoSeedCounts:
 
     session.flush()  # assign ids for bank_sip_txns and pending links
 
-    _seed_fx_rates(session, today=today)
-    _seed_benchmark_navs(session, today=today)
     inst_count, inv_txn_count, inv_accounts = _seed_investments(
         session, user_id=user_id, today=today, bank_sip_txns=bank_sip_txns
     )
     _seed_allocation_targets(session, user_id=user_id, inv_accounts=inv_accounts)
     _seed_peer_ledger(session, user_id=user_id, today=today, by_row=by_row)
 
-    # Warm up portfolio daily snapshots for instant load of /portfolio & /net-worth
-    try:
-        invalidate_portfolio_snapshots(session, user_id=user_id, from_date=date_t(2000, 1, 1))
-        get_or_compute_portfolio_timeseries(
-            session,
-            user_id=user_id,
-            scope_type="all",
-            to_date=today,
-            persist=True,
-        )
-        for acc in inv_accounts.values():
-            get_or_compute_portfolio_timeseries(
-                session,
-                user_id=user_id,
-                scope_type="account",
-                scope_id=acc.id,
-                to_date=today,
-                persist=True,
-            )
-    except Exception:
-        logger.exception("portfolio_timeseries_warmup_failed")
+    invalidate_portfolio_cache(user_id)
 
     session.flush()
     return DemoSeedCounts(
@@ -712,98 +682,6 @@ def _seed_peer_ledger(
     return 2
 
 
-def _seed_fx_rates(session: Session, *, today: date_t) -> None:
-    """Seed USD->INR rates for the demo dataset (today's rate + demo txn dates).
-
-    Ensures demo USD holdings (AAPL, VOO) have valid INR conversions for %Alloc and XIRR
-    without requiring an initial external Frankfurter fetch.
-    """
-    rates_by_date: dict[date_t, Decimal] = {
-        today: Decimal("89.50"),
-    }
-    for spec in build_demo_instruments(today):
-        if spec.get("currency") == "USD":
-            for t in spec.get("txns", []):
-                if "date" in t and "fx" in t:
-                    rates_by_date[date_t.fromisoformat(str(t["date"]))] = Decimal(str(t["fx"]))
-
-    rows: list[dict[str, object]] = [
-        {
-            "date": d,
-            "from_currency": "USD",
-            "to_currency": "INR",
-            "rate": rate,
-            "source": "demo_seed",
-        }
-        for d, rate in rates_by_date.items()
-    ]
-    insert_skip_existing(
-        session,
-        FxRateQuote,
-        rows,
-        conflict_cols=["from_currency", "to_currency", "date"],
-        label="fx_rates",
-    )
-
-
-def _seed_benchmark_navs(session: Session, *, today: date_t) -> None:
-    """Seed synthetic daily NAV history for the Nifty 50 benchmark (amfi_code: 120716).
-
-    Ensures the demo portfolio's benchmark comparison, mPME counterfactual, and alpha
-    metrics function out-of-the-box without requiring an initial external mfapi fetch.
-    """
-    b = session.scalar(
-        select(Benchmark).where(Benchmark.amfi_code == "120716", Benchmark.archived_at.is_(None))
-    )
-    if b is None:
-        return
-
-    existing_count = (
-        session.scalar(select(func.count(BenchmarkNav.id)).where(BenchmarkNav.benchmark_id == b.id))
-        or 0
-    )
-    if existing_count > 0:
-        return
-
-    start_date = today - timedelta(days=450)
-    cur = start_date
-    nav_val = Decimal("195.00")
-    rows: list[dict[str, object]] = []
-
-    # 100% deterministic pseudo-random market walk with authentic Nifty 50 volatility (~12% p.a.)
-    # and realistic pullbacks including the October 2026 dip
-    rng = random.Random(42)
-    daily_mu = 0.035 / 365.0
-    daily_sigma = 0.12 / math.sqrt(365.0)
-
-    while cur <= today:
-        rows.append(
-            {
-                "benchmark_id": b.id,
-                "nav_date": cur,
-                "nav": nav_val,
-            }
-        )
-        dip_factor = 0.0
-        if date_t(2026, 10, 1) <= cur <= date_t(2026, 10, 20):
-            dip_factor = -0.002
-        elif date_t(2026, 10, 21) <= cur <= date_t(2026, 10, 31):
-            dip_factor = 0.001
-
-        ret = rng.gauss(daily_mu + dip_factor, daily_sigma)
-        next_nav = max(150.0, float(nav_val) * (1.0 + ret))
-        nav_val = Decimal(str(round(next_nav, 2))).quantize(Decimal("0.01"))
-        cur += timedelta(days=1)
-
-    insert_skip_existing(
-        session,
-        BenchmarkNav,
-        rows,
-        conflict_cols=["benchmark_id", "nav_date"],
-        label="benchmark_nav",
-    )
-
-
 def _get_or_create_investment_account(
     session: Session,
     *,
@@ -850,9 +728,10 @@ def _seed_investments(
     investment txns have no dedup key), mirroring the HTTP script's gate. INR
     instruments stamp ``fx_rate_to_inr=1`` — the identity conversion (PRD §F7); a USD
     instrument's txns stamp the dataset's literal rate for each date.
-    ``fingerprint`` stays NULL (manual rows aren't CAS-deduped). ``nav_updated_at`` is
-    the seed date, because the seeded NAV is a made-up price for *now* and a valuation
-    date is what that column means on every path.
+    ``fingerprint`` stays NULL (manual rows aren't CAS-deduped). A market-mode instrument
+    carries no ``current_nav`` or ``nav_updated_at`` (cleared on an existing one), so the demo
+    never shows a made-up price for today. A hand-priced one keeps its seeded valuation, dated
+    the first seed day and never re-stamped.
     """
     inst_made = 0
     inv_txn_made = 0
@@ -901,13 +780,16 @@ def _seed_investments(
             )
         )
         if existing is not None:
-            existing.current_nav = Decimal(str(spec["current_nav"]))
+            if existing.pricing_mode == "market":
+                # A database seeded before this rule still carries a made-up NAV here.
+                existing.current_nav = None
+                existing.nav_updated_at = None
+            elif "current_nav" in spec:
+                existing.current_nav = Decimal(str(spec["current_nav"]))
+                if existing.nav_updated_at is None:
+                    existing.nav_updated_at = clock.as_valuation_stamp(today)  # first seed only
             if spec.get("isin") and existing.isin != spec["isin"]:
                 existing.isin = str(spec["isin"])
-            if existing.nav_updated_at is not None and existing.nav_updated_at < as_valuation_stamp(
-                today
-            ):
-                existing.nav_updated_at = as_valuation_stamp(today)
 
             # Reconcile target account on any existing transactions for this instrument
             session.execute(
@@ -984,6 +866,12 @@ def _seed_investments(
             rebuild_realised_lots(session, user_id=user_id, instrument_id=existing.id)
             continue
 
+        # A market-mode instrument gets no seeded price: the price sync supplies the real close,
+        # and offline it is valued at its trade price (ADR-0022 rule 4). Only a hand-priced
+        # instrument keeps a seeded valuation, dated the day it was first seeded.
+        market_priced = (
+            default_pricing_mode(str(spec["asset_class"]), str(spec["exchange"])) == "market"
+        )
         instrument = Instrument(
             user_id=user_id,
             symbol=symbol,
@@ -994,11 +882,8 @@ def _seed_investments(
             # Optional per spec — only the MF carries one, and without it AMFI can never
             # match the row (see the ``isin`` note in app.core.demo_data).
             isin=str(spec["isin"]) if spec.get("isin") else None,
-            current_nav=Decimal(str(spec["current_nav"])),
-            # Seeded NAVs are as-of the seed date. Left NULL, the showcase rendered a
-            # blank valuation age on every /holdings row and no catalogue staleness at
-            # all — the honesty signals invisible in the one dataset the public demo shows.
-            nav_updated_at=as_valuation_stamp(today),
+            current_nav=None if market_priced else Decimal(str(spec["current_nav"])),
+            nav_updated_at=None if market_priced else clock.as_valuation_stamp(today),
         )
         session.add(instrument)
         session.flush()  # assign id for the txn FK

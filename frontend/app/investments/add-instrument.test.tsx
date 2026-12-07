@@ -103,3 +103,53 @@ describe("AddInstrumentDialog currency (B19)", () => {
     });
   });
 });
+
+describe("AddInstrumentDialog pricing mode", () => {
+  it("omits pricing_mode when left on Automatic", async () => {
+    const captured = captureCreate();
+    const { user } = renderWithProviders(<AddInstrumentDialog onClose={vi.fn()} />);
+
+    await user.type(screen.getByLabelText("Symbol"), "SYM");
+    await user.type(screen.getByLabelText("Name"), "Some instrument");
+    expect(screen.getByRole("button", { name: /Pricing/ })).toHaveTextContent(
+      "Automatic (default)",
+    );
+    await user.click(screen.getByRole("button", { name: "Add" }));
+
+    await waitFor(() => expect(captured.body).not.toBeNull());
+    expect(captured.body).not.toHaveProperty("pricing_mode");
+  });
+
+  it("sends the mode that was chosen", async () => {
+    const captured = captureCreate();
+    const { user } = renderWithProviders(<AddInstrumentDialog onClose={vi.fn()} />);
+
+    await user.type(screen.getByLabelText("Symbol"), "SYM");
+    await user.type(screen.getByLabelText("Name"), "Some instrument");
+    await user.click(screen.getByRole("button", { name: /Pricing/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Manual valuation" }));
+    await user.click(screen.getByRole("button", { name: "Add" }));
+
+    await waitFor(() => expect(captured.body?.pricing_mode).toBe("manual"));
+  });
+
+  it("shows the server's reason when market is refused for a class without a feed", async () => {
+    server.use(
+      http.post("*/api/v1/instruments", () =>
+        HttpResponse.json(
+          { detail: [{ msg: "Value error, other on MFCentral has no price feed" }] },
+          { status: 422 },
+        ),
+      ),
+    );
+    const { user } = renderWithProviders(<AddInstrumentDialog onClose={vi.fn()} />);
+
+    await user.type(screen.getByLabelText("Symbol"), "SYM");
+    await user.type(screen.getByLabelText("Name"), "Some instrument");
+    await user.click(screen.getByRole("button", { name: /Pricing/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Market price" }));
+    await user.click(screen.getByRole("button", { name: "Add" }));
+
+    expect(await screen.findByText(/has no price feed/)).toBeInTheDocument();
+  });
+});

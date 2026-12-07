@@ -24,6 +24,9 @@ const mockHoldings: HoldingRead[] = [
     price_pnl_inr_paise: 150000,
     fx_pnl_inr_paise: 0,
     nav_staleness_days: 0,
+    price_source: "market",
+    price_as_of: "2026-05-01",
+    pricing_mode: "market",
     supports_price_feed: true,
   },
   {
@@ -44,6 +47,9 @@ const mockHoldings: HoldingRead[] = [
     price_pnl_inr_paise: 860000,
     fx_pnl_inr_paise: 270000,
     nav_staleness_days: 1,
+    price_source: "market",
+    price_as_of: "2026-05-01",
+    pricing_mode: "market",
     supports_price_feed: true,
   },
   {
@@ -64,6 +70,9 @@ const mockHoldings: HoldingRead[] = [
     price_pnl_inr_paise: 100000,
     fx_pnl_inr_paise: 0,
     nav_staleness_days: 0,
+    price_source: "market",
+    price_as_of: "2026-05-01",
+    pricing_mode: "market",
     supports_price_feed: true,
   },
 ];
@@ -80,7 +89,7 @@ const mockSummary: PortfolioSummaryResponse = {
   hpr: 0.154,
   duration_days: 420,
   holdings_count: 3,
-  null_nav_count: 0,
+  trade_priced_count: 0,
   fx_unavailable_count: 0,
   allocations: [],
   holding_xirr: [
@@ -203,5 +212,56 @@ describe("HoldingsTable", () => {
     );
     expect(bonusDash).toBeInTheDocument();
     expect(bonusDash).toHaveTextContent("—");
+  });
+  describe("price age and source under Current value", () => {
+    function renderOne(over: Partial<HoldingRead>) {
+      server.use(
+        http.get("*/api/v1/holdings", () =>
+          HttpResponse.json({ holdings: [{ ...mockHoldings[0], ...over }] }),
+        ),
+        http.get("*/api/v1/portfolio/summary", () => HttpResponse.json(mockSummary)),
+      );
+      renderWithProviders(<HoldingsTable />, { initialBalanceHidden: false });
+    }
+
+    it("does not tell a manual-mode fund with a feed to refresh prices", async () => {
+      renderOne({
+        asset_class: "indian_mf",
+        pricing_mode: "manual",
+        price_source: "manual",
+        supports_price_feed: true,
+        nav_staleness_days: 10,
+      });
+
+      const age = await screen.findByText("10d old");
+      expect(age).toHaveAttribute("title", expect.stringContaining("update it yourself"));
+      expect(age.getAttribute("title")).not.toContain("Refresh prices");
+    });
+
+    it("still tells a market-priced holding to refresh prices when its NAV is old", async () => {
+      renderOne({ nav_staleness_days: 10 });
+
+      expect(await screen.findByText("10d old")).toHaveAttribute(
+        "title",
+        expect.stringContaining("Refresh prices to update it."),
+      );
+    });
+
+    it("labels a trade-priced value with its source and date", async () => {
+      renderOne({
+        price_source: "trade",
+        price_as_of: "2025-02-03",
+        nav_staleness_days: null,
+      });
+
+      expect(await screen.findByText("at trade price · 3 Feb 2025")).toBeInTheDocument();
+    });
+
+    it("shows no trade-price label for a market price", async () => {
+      renderOne({});
+
+      await screen.findByText("priced today");
+      expect(screen.queryByText(/at trade price/)).toBeNull();
+    });
   });
 });

@@ -14,7 +14,9 @@ AMFI NAVAll, which is what the CSV importer's rows already got.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from contextlib import nullcontext
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -24,9 +26,18 @@ from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from app.core import clock
-from app.models import User
+from app.models import Instrument, User
 from app.schemas import InstrumentCreate
-from app.services.nav_snapshot_service import refresh_navs
+from app.services.market_pricing import (
+    AmfiBulkClient,
+    HostGate,
+    PricePoint,
+    default_host_policies,
+    to_micros,
+)
+from app.services.market_pricing.symbols import price_key_for
+from app.services.market_pricing.sync import PriceSources, sync_prices
+from tests.price_fakes import FakeProvider, SimClock
 
 _MINIMAL = {
     # A scheme handle, NOT an ISIN. The ISIN has its own field now; typing one into
@@ -46,7 +57,6 @@ _NAVALL_BODY = (
 _GROWTH_ISIN = "INF209KA12Z1"
 _REINVEST_ISIN = "INF209KA13Z9"  # same scheme, different key — still a conflicting write
 _FIXTURE_NAV = "105.9219"
-_FIXTURE_NAV_DATE = date(2026, 6, 20)
 
 
 def _stamp(d: date) -> str:
@@ -151,7 +161,7 @@ def test_asset_class_currency_rule(client: TestClient, seeded_user: User) -> Non
         {"asset_class": "fd", "currencies": ["INR", "USD"], "supports_price_feed": False},
         {"asset_class": "bond", "currencies": ["INR", "USD"], "supports_price_feed": False},
         {"asset_class": "nps", "currencies": ["INR"], "supports_price_feed": False},
-        {"asset_class": "gold", "currencies": ["INR", "USD"], "supports_price_feed": False},
+        {"asset_class": "gold", "currencies": ["INR", "USD"], "supports_price_feed": True},
         {"asset_class": "other", "currencies": ["INR", "USD"], "supports_price_feed": False},
     ]
 
@@ -272,6 +282,126 @@ def test_delete_soft_then_recreate(client: TestClient, seeded_user: User) -> Non
 
 
 # --------------------------------------------------------------------------------------
+# pricing_mode (ADR-0022 rule 3)
+# --------------------------------------------------------------------------------------
+
+
+def _pricing_mode(client: TestClient, instrument_id: int) -> str:
+    rows = client.get("/api/v1/instruments").json()
+    return next(r["pricing_mode"] for r in rows if r["id"] == instrument_id)
+
+
+def test_pricing_mode_rules(client: TestClient, seeded_user: User) -> None:
+    """A new instrument gets its class's routing default, ``market`` is refused where no
+    feed exists, ``manual`` is always allowed, and the mode can be edited but not cleared."""
+    mf = client.post("/api/v1/instruments", json=_MINIMAL)
+    fd = client.post(
+        "/api/v1/instruments", json={**_MINIMAL, "symbol": "SBIFD", "asset_class": "fd"}
+    )
+    assert mf.status_code == fd.status_code == 201
+    assert mf.json()["pricing_mode"] == "market"
+    assert fd.json()["pricing_mode"] == "manual"
+
+    refused = client.post(
+        "/api/v1/instruments",
+        json={**_MINIMAL, "symbol": "SBIFD2", "asset_class": "fd", "pricing_mode": "market"},
+    )
+    assert refused.status_code == 422
+
+    kept = client.post(
+        "/api/v1/instruments", json={**_MINIMAL, "symbol": "HAND", "pricing_mode": "manual"}
+    )
+    assert kept.status_code == 201
+    assert kept.json()["pricing_mode"] == "manual"
+
+    bond = client.post(
+        "/api/v1/instruments", json={**_MINIMAL, "symbol": "GSEC", "asset_class": "bond"}
+    ).json()
+    to_market = client.patch(f"/api/v1/instruments/{bond['id']}", json={"pricing_mode": "market"})
+    assert to_market.status_code == 422
+    assert _pricing_mode(client, bond["id"]) == "manual"
+
+    flipped = client.patch(
+        f"/api/v1/instruments/{mf.json()['id']}", json={"pricing_mode": "manual"}
+    )
+    assert flipped.status_code == 200
+    assert flipped.json()["pricing_mode"] == "manual"
+    assert _pricing_mode(client, mf.json()["id"]) == "manual"
+
+    cleared = client.patch(f"/api/v1/instruments/{mf.json()['id']}", json={"pricing_mode": None})
+    assert cleared.status_code == 422
+    assert _pricing_mode(client, mf.json()["id"]) == "manual"
+
+
+def test_pricing_mode_edit_drops_the_cached_portfolio(
+    client: TestClient, seeded_user: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mode change is a real write: it is not short-circuited as a no-op and it invalidates
+    the portfolio cache, since the value a reader shows depends on the mode."""
+    seen: list[object] = []
+    monkeypatch.setattr(
+        "app.api.v1.instruments.invalidate_portfolio_cache", lambda uid: seen.append(uid)
+    )
+    iid = client.post("/api/v1/instruments", json=_MINIMAL).json()["id"]
+
+    assert (
+        client.patch(f"/api/v1/instruments/{iid}", json={"pricing_mode": "manual"}).status_code
+        == 200
+    )
+    assert len(seen) == 1
+    # Restating the same mode changes nothing, so nothing is invalidated.
+    assert (
+        client.patch(f"/api/v1/instruments/{iid}", json={"pricing_mode": "manual"}).status_code
+        == 200
+    )
+    assert len(seen) == 1
+
+
+# --------------------------------------------------------------------------------------
+# archive guard (ADR-0022 rule 19)
+# --------------------------------------------------------------------------------------
+
+
+def _txn(instrument_id: int, kind: str, units: str, day: str) -> dict[str, object]:
+    return {
+        "date": day,
+        "instrument_id": instrument_id,
+        "transaction_type": kind,
+        "units": units,
+        "price_per_unit_native": "100",
+        "amount_native_paise": int(Decimal(units) * 100 * 100),
+    }
+
+
+def test_archive_refused_with_units(client: TestClient, seeded_user: User) -> None:
+    """An instrument that still holds units cannot be archived: archiving would drop it from
+    holdings and the net-worth history while the units are still owned."""
+    held = client.post("/api/v1/instruments", json=_MINIMAL).json()["id"]
+    idle = client.post("/api/v1/instruments", json={**_MINIMAL, "symbol": "IDLE"}).json()["id"]
+    buy = client.post("/api/v1/investment-transactions", json=_txn(held, "buy", "10", "2026-06-01"))
+    assert buy.status_code == 201, buy.text
+
+    refused = client.delete(f"/api/v1/instruments/{held}")
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == (
+        "This instrument still holds units. Sell them first, then archive it."
+    )
+    assert (
+        next(r for r in client.get("/api/v1/instruments").json() if r["id"] == held)["archived_at"]
+        is None
+    )
+
+    sell = client.post(
+        "/api/v1/investment-transactions", json=_txn(held, "sell", "10", "2026-06-02")
+    )
+    assert sell.status_code == 201, sell.text
+    assert client.delete(f"/api/v1/instruments/{held}").status_code == 204
+
+    # No transactions at all: nothing is held, so it archives.
+    assert client.delete(f"/api/v1/instruments/{idle}").status_code == 204
+
+
+# --------------------------------------------------------------------------------------
 # nav_as_of — nav_updated_at is the VALUATION date, on the manual path too (B#48)
 # --------------------------------------------------------------------------------------
 
@@ -281,7 +411,7 @@ def test_create_nav_as_of_is_the_valuation_date(client: TestClient, seeded_user:
 
     Before this, the route stamped the write instant, so every staleness reader answered
     0 for exactly the hand-priced classes (fd / bond / nps / gold / other) that
-    ``refresh-navs`` classes as ``skipped`` and can therefore never correct.
+    the price sync has no feed for, so only the user can correct them.
     """
     as_of = clock.today() - timedelta(days=90)
     resp = client.post(
@@ -394,7 +524,7 @@ def test_patch_nav_as_of_alone_is_rejected(client: TestClient, seeded_user: User
 
 def test_create_normalises_and_stores_isin(client: TestClient, seeded_user: User) -> None:
     """Padded / lower-case input is trimmed and upper-cased, exactly as the CSV parser
-    does — ``_apply_mf_nav`` matches the AMFI index on exact string equality, so two
+    does — the ISIN is the price key, matched on exact string equality, so two
     spellings of one identity key are one unpriceable holding."""
     resp = client.post(
         "/api/v1/instruments", json={**_MINIMAL, "isin": f"  {_GROWTH_ISIN.lower()} "}
@@ -453,37 +583,64 @@ def test_a_ui_created_fund_is_priceable_from_amfi(
 ) -> None:
     """PRD §Verification §4: the UI path reaches the CSV path's pricing outcome.
 
-    THE point of B#52. ``_apply_mf_nav`` matches strictly on ``inst.isin``, and until now
-    only the CSV importer could set it — so an MF registered through Add-instrument could
-    never be auto-priced, and delete-and-re-import-by-CSV was the only recovery. The
-    instrument here is created through the real route (schema, normalisation and all);
-    only the AMFI *source* is mocked, and the ``session`` fixture shares the engine with
-    the route so it sees that committed row.
-
-    The first bind also has to say which scheme it matched: ``isin`` is free-text with no
-    checksum and no uniqueness constraint, so a wrong-but-valid one would otherwise price
-    this holding off another fund permanently and silently.
+    THE point of B#52. The price key of a mutual fund is its ISIN, and until the ISIN had its
+    own field only the CSV importer could set it, so an MF registered through Add-instrument
+    could never be priced. The instrument here is created through the real route (schema,
+    normalisation and all), held through the real transaction route, and priced by a real
+    ``sync_prices`` run; only the feeds are fakes. ``/holdings`` then shows the stored close.
     """
-    created = client.post("/api/v1/instruments", json={**_MINIMAL, "isin": _GROWTH_ISIN})
+    created = client.post(
+        "/api/v1/instruments", json={**_MINIMAL, "isin": f" {_GROWTH_ISIN.lower()} "}
+    )
     assert created.status_code == 201
+    iid = created.json()["id"]
+    assert client.post(
+        "/api/v1/investment-transactions",
+        json={
+            "date": "2026-06-01",
+            "instrument_id": iid,
+            "transaction_type": "buy",
+            "units": "10",
+            "price_per_unit_native": "100",
+            "amount_native_paise": 100_000,
+        },
+    ).is_success
+    inst = session.get(Instrument, iid)
+    assert inst is not None
+    assert price_key_for(inst) == _GROWTH_ISIN
 
-    with httpx.Client(
-        transport=httpx.MockTransport(lambda r: httpx.Response(200, content=_NAVALL_BODY))
-    ) as http:
-        result = refresh_navs(
-            session,
-            user_id=seeded_user.id,
-            client=http,
-            amfi_url=_AMFI_URL,
-            yahoo_base_url="https://yahoo.test/v8/finance/chart",
-            as_of=_FIXTURE_NAV_DATE,
-        )
-    session.commit()
+    sim = SimClock(datetime(2026, 6, 27, 6, 0))  # Saturday morning: Friday's NAV is out
+    mfapi = FakeProvider("mfapi")
+    mfapi.series["119551"] = [PricePoint(date(2026, 6, 26), to_micros(Decimal(_FIXTURE_NAV)))]
+    sources = PriceSources(
+        yahoo=FakeProvider("yahoo"),
+        mfapi=mfapi,
+        amfi=AmfiBulkClient(
+            httpx.Client(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200, content=_NAVALL_BODY))
+            ),
+            (_AMFI_URL,),
+            monotonic=sim.monotonic,
+        ),
+        fx_client=httpx.Client(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[]))
+        ),
+        fx_base_url="https://fx.test/v2",
+        gate=HostGate(
+            default_host_policies(), monotonic=sim.monotonic, sleep=sim.sleep, rng=lambda: 0.0
+        ),
+    )
 
-    assert result.mf_updated == 1
-    assert result.unmatched == 0
-    assert any("matched AMFI scheme" in w for w in result.warnings)
+    sync_prices(
+        trigger="manual",
+        session_factory=lambda: nullcontext(session),
+        sources=sources,
+        now=sim,
+    )
 
-    row = next(r for r in client.get("/api/v1/instruments").json() if r["isin"] == _GROWTH_ISIN)
-    assert row["current_nav"] == _FIXTURE_NAV
-    assert row["nav_updated_at"] == _stamp(_FIXTURE_NAV_DATE)
+    # The scheme code came from the AMFI file, matched on the ISIN the user typed.
+    assert mfapi.calls == [("119551", None)]
+    (holding,) = client.get("/api/v1/holdings").json()["holdings"]
+    assert holding["price_source"] == "market"
+    assert holding["price_as_of"] == "2026-06-26"
+    assert holding["current_nav"] == _FIXTURE_NAV

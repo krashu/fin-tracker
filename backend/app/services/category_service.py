@@ -37,6 +37,11 @@ FALLBACK_CATEGORY_NAME = "Other"
 # cashback credit is staged like any other positive spend.
 CASHBACK_CATEGORY_NAME = "Cashback"
 
+# The seeded spend subcategory a demat AMC or DP charge is pre-filled into at import
+# (ADR-0011 rule 14). Resolved by NAME + kind "spend" like Cashback: archived or renamed,
+# the charge is staged like any other debit.
+FEES_CATEGORY_NAME = "Bank & Card Fees"
+
 # Spend Seam (Milestone 1 Step 3 / taxonomy plan): category for bank debits funding
 # investments. Excluded from living expense aggregates in dashboards and overview.
 INVESTMENT_TRANSFER_CATEGORY_NAME = "Investments & Savings"
@@ -292,9 +297,10 @@ def default_category_id(
     ``None`` if the user archived or renamed it away.
 
     Used for the spend "Cashback" a cashback credit is pre-filled into
-    (ADR-0013): at staging (``import_service.import_statement``) and at commit
+    (ADR-0013), and the "Bank & Card Fees" a demat AMC or DP charge is (ADR-0011
+    rule 14): at staging (``import_service.import_statement``) and at commit
     (``app.api.v1.imports.commit_import_batch``, to recognise that prefill).
-    ``None`` there means the credit is staged like any other positive spend.
+    ``None`` there means the row is staged like any other spend.
     The fallback "Other" always exists and has its own lookup,
     :func:`fallback_category_id`."""
     return session.scalar(

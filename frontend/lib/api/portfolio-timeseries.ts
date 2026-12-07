@@ -55,7 +55,6 @@ export type FetchPortfolioTimeseriesParams = {
   from_date?: string;
   to_date?: string;
   benchmark_id?: number | null;
-  persist?: boolean;
 };
 
 export function fetchPortfolioTimeseries(
@@ -76,9 +75,6 @@ export function fetchPortfolioTimeseries(
   }
   if (params?.benchmark_id != null) {
     qs.set("benchmark_id", String(params.benchmark_id));
-  }
-  if (params?.persist) {
-    qs.set("persist", "true");
   }
   const s = qs.toString();
   return request<PortfolioTimeseriesResponse>(

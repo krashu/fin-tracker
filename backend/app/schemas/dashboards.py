@@ -525,12 +525,13 @@ class OverviewResponse(BaseModel):
       ``spend_ytd_paise`` (its calendar-YTD spend). Investment accounts are
       **excluded** because they're placeholders whose value is already counted as
       ``portfolio_value_paise``. See ``AccountBalanceRow``.
-    * ``portfolio_value_paise`` — INR rollup of current value over holdings
-      **with** a NAV; null-NAV holdings count as 0 (never their cost). USD
-      holdings convert at today's cached USD→INR rate (PRD §F7/F8).
-    * ``fx_unavailable_count`` — priced USD holdings excluded from the rollup
-      because no FX rate is cached (honesty flag, cf. ``PortfolioSummary`` /
-      ``HoldingsValueRollup`` — never silently shrinks net worth).
+    * ``portfolio_value_paise`` — INR rollup of current value over every holding
+      PriceBook values, trade-priced ones included (ADR-0022 rule 4). USD
+      holdings convert at the newest cached USD→INR rate, or the trade's stamped rate before
+      the first cached one (PRD §F7/F8).
+    * ``fx_unavailable_count`` — holdings PriceBook has no price for, left out of the rollup
+      (honesty flag, cf. ``PortfolioSummary`` / ``HoldingsValueRollup`` — never silently
+      shrinks net worth).
     * ``income_paise`` / ``expense_paise`` / ``net_paise`` — the requested
       period's totals, identical in meaning to ``PeriodTotalsResponse``
       (``expense_paise`` is the signed Σ(spend) ≤ 0; ``net = income +

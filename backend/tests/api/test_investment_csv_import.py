@@ -8,22 +8,33 @@ and the PII-safety of the per-row warnings. The parsing / dedup logic is unit-te
 
 from __future__ import annotations
 
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import User
+from app.api.deps import get_fx_fetcher
+from app.main import app
+from app.models import FxRateQuote, InvestmentTransaction, User
+from app.services.fx_service import FxRefreshResult
 
 _URL = "/api/v1/imports/investments"
 _FIXTURES = Path(__file__).parent.parent / "fixtures" / "investment_csv"
 
 
-def _post(client: TestClient, csv: str, asset_class: str = "indian_equity"):  # type: ignore[no-untyped-def]
+def _post(  # type: ignore[no-untyped-def]
+    client: TestClient, csv: str, asset_class: str = "indian_equity", account_id: object = None
+):
+    data = {"asset_class": asset_class}
+    if account_id is not None:
+        data["account_id"] = str(account_id)
     return client.post(
         _URL,
         files={"file": ("tradebook.csv", csv.encode("utf-8"), "text/csv")},
-        data={"asset_class": asset_class},
+        data=data,
     )
 
 
@@ -49,8 +60,13 @@ def test_import_returns_summary(client: TestClient, seeded_user: User) -> None:
 
     holdings = client.get("/api/v1/holdings").json()["holdings"]
     assert {h["symbol"] for h in holdings} == {"INFY", "TCS"}
-    # No NAV from a CSV → current value unavailable.
-    assert all(h["current_value_native_paise"] is None for h in holdings)
+    # No NAV from a CSV: each holding is valued at its trade price (ADR-0022 rule 4),
+    # 10 x 100 and 5 x 200 rupees.
+    assert {h["symbol"]: h["current_value_native_paise"] for h in holdings} == {
+        "INFY": 100_000,
+        "TCS": 100_000,
+    }
+    assert all(h["price_source"] == "trade" for h in holdings)
 
 
 def test_bad_csv_returns_generic_422(client: TestClient, seeded_user: User) -> None:
@@ -73,7 +89,47 @@ def test_usd_row_without_fx_rate_rejected_in_summary(client: TestClient, seeded_
     assert body["txns_imported"] == 0
     assert body["rows_rejected"] == 1
     assert body["warnings"] and body["warnings"][0].startswith("row ")
-    assert "/fx/refresh" in body["warnings"][0]
+    assert "isn't available yet" in body["warnings"][0]
+
+
+def test_usd_import_stamps_the_rates_its_fetcher_inserts(
+    client: TestClient, seeded_user: User, session: Session
+) -> None:
+    # The suite's default fetcher inserts nothing; this one writes rows, so the import
+    # stamps what the one fetch returned, including a date inside a cached hole.
+    session.add_all(
+        FxRateQuote(date=d, from_currency="USD", to_currency="INR", rate=Decimal(r), source="seed")
+        for d, r in [(date(2024, 1, 2), "80"), (date(2024, 3, 1), "83")]
+    )
+    session.commit()
+    calls: list[tuple[date, date]] = []
+
+    def fetcher(s: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        s.add(
+            FxRateQuote(
+                date=date(2024, 2, 14),
+                from_currency="USD",
+                to_currency="INR",
+                rate=Decimal("82"),
+                source="t",
+            )
+        )
+        s.flush()
+        return FxRefreshResult(rates_inserted=1)
+
+    app.dependency_overrides[get_fx_fetcher] = lambda: fetcher
+    resp = _post(
+        client,
+        "date,type,symbol,units,price,amount,currency\n2024-02-14,buy,AAPL,10,100,1000,USD\n",
+        asset_class="us_equity",
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()["txns_imported"] == 1
+    assert calls == [(date(2024, 1, 3), date(2024, 2, 14))]
+    session.expire_all()
+    assert session.scalar(select(InvestmentTransaction.fx_rate_to_inr)) == Decimal("82")
 
 
 def test_import_oversell_row_rejected(client: TestClient, seeded_user: User) -> None:
@@ -271,3 +327,71 @@ def test_drivewealth_us_import_with_stock_split(
     # Net units for GOOG is 0 (fully closed lot, no open holding)
     holdings = client.get("/api/v1/holdings").json()["holdings"]
     assert not any(h["symbol"] == "GOOG" for h in holdings)
+
+
+def _make_account(client: TestClient, name: str) -> int:
+    res = client.post(
+        "/api/v1/investment-accounts",
+        json={"name": name, "account_type": "demat", "provider": "zerodha"},
+    )
+    assert res.status_code == 201, res.text
+    return res.json()["id"]
+
+
+_ONE_BUY = "date,type,symbol,units,price,amount\n2024-01-01,buy,INFY,10,100,1000\n"
+
+
+def test_import_into_the_chosen_account(
+    client: TestClient, seeded_user: User, session: Session
+) -> None:
+    """The picked ``account_id`` receives the rows; without it the default account does."""
+    account_id = _make_account(client, "Zerodha")
+
+    resp = _post(client, _ONE_BUY, account_id=account_id)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["txns_imported"] == 1
+    txn = session.scalar(select(InvestmentTransaction))
+    assert txn is not None
+    assert txn.account_id == account_id
+
+
+def test_import_rejects_unknown_or_inactive_account(client: TestClient, seeded_user: User) -> None:
+    """A missing or deactivated account is a generic 422, not a 500."""
+    inactive_id = _make_account(client, "Old broker")
+    assert (
+        client.patch(
+            f"/api/v1/investment-accounts/{inactive_id}", json={"is_active": False}
+        ).status_code
+        == 200
+    )
+
+    for bad_id in (999_999, inactive_id):
+        resp = _post(client, _ONE_BUY, account_id=bad_id)
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["detail"] == "investment account not found or inactive"
+    assert client.get("/api/v1/holdings").json()["holdings"] == []
+
+
+def test_reupload_into_inactive_account_is_still_422(client: TestClient, seeded_user: User) -> None:
+    """The account check runs before the same-file short-circuit, not after it."""
+    assert _post(client, _ONE_BUY).status_code == 200
+    inactive_id = _make_account(client, "Old broker")
+    client.patch(f"/api/v1/investment-accounts/{inactive_id}", json={"is_active": False})
+
+    resp = _post(client, _ONE_BUY, account_id=inactive_id)
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"] == "investment account not found or inactive"
+
+
+def test_import_rejects_non_integer_account_id(client: TestClient, seeded_user: User) -> None:
+    resp = _post(client, _ONE_BUY, account_id="not-a-number")
+    assert resp.status_code == 422
+
+
+def test_import_rejects_out_of_range_account_id(client: TestClient, seeded_user: User) -> None:
+    """An id past SQLite's int64 is a 422, not a 500 from the driver's bind."""
+    for bad_id in (2**63, 0, -1):
+        resp = _post(client, _ONE_BUY, account_id=bad_id)
+        assert resp.status_code == 422, (bad_id, resp.text)

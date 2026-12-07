@@ -30,9 +30,16 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator, model_validator
 
 from app.models.account import CurrencyStr
-from app.models.instrument import AssetClassStr, ExchangeStr, class_currencies
+from app.models.instrument import (
+    AssetClassStr,
+    ExchangeStr,
+    PricingModeStr,
+    class_currencies,
+    class_has_feed,
+)
 from app.models.investment_transaction import InvestmentTxnTypeStr
 from app.schemas._common import reject_null_name
+from app.services.market_pricing.book import PriceSource
 
 # A Decimal that serializes to a fixed-point JSON string (never scientific
 # notation, never a lossy float). ``normalize()`` strips quantize padding (e.g.
@@ -50,7 +57,7 @@ def normalise_isin(v: object) -> object:
 
     Byte-for-byte the normalisation ``parsers/investment_csv.py`` applies, so a scheme
     registered through the form and the same scheme arriving in a CSV cannot end up as
-    two spellings of one identity key — ``_apply_mf_nav`` matches the AMFI index on exact
+    two spellings of one identity key — the price sync matches the AMFI index on exact
     string equality, so a stray space is an unpriceable holding. Non-``str`` input passes
     through untouched for Pydantic to reject with its own message.
 
@@ -90,6 +97,8 @@ class InstrumentCreate(BaseModel):
     current_nav: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=8)
     nav_as_of: date_t | None = None
     isin: str | None = Field(default=None, min_length=12, max_length=12)
+    # Omitted: the route picks the class's default (``market`` where a feed exists).
+    pricing_mode: PricingModeStr | None = None
 
     @field_validator("isin", mode="before")
     @classmethod
@@ -109,6 +118,15 @@ class InstrumentCreate(BaseModel):
         allowed = class_currencies(self.asset_class)
         if self.currency not in allowed:
             raise ValueError(f"{self.asset_class} instruments must have currency={allowed[0]}")
+        return self
+
+    @model_validator(mode="after")
+    def _check_pricing_mode(self) -> InstrumentCreate:
+        if self.pricing_mode == "market" and not class_has_feed(self.asset_class, self.exchange):
+            raise ValueError(
+                f"{self.asset_class} on {self.exchange} has no price feed, so it cannot be "
+                "market-priced"
+            )
         return self
 
     @model_validator(mode="after")
@@ -132,8 +150,7 @@ class InstrumentRead(BaseModel):
     ``isin`` is exposed because it is now client-settable and **write-once** — a form that
     cannot see whether one is already stored cannot tell the user why their edit is
     refused, and cannot show which holdings are unmatchable to AMFI NAVAll.
-    ``amfi_code`` stays hidden: it is server-derived on first NAV match and has no client
-    use.
+    ``amfi_code`` stays hidden: nothing sets it and the client has no use for it.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -144,6 +161,7 @@ class InstrumentRead(BaseModel):
     asset_class: AssetClassStr
     currency: CurrencyStr
     exchange: ExchangeStr
+    pricing_mode: PricingModeStr
     isin: str | None
     current_nav: DecimalStr | None
     nav_updated_at: datetime | None
@@ -153,8 +171,8 @@ class InstrumentRead(BaseModel):
 class InstrumentUpdate(BaseModel):
     """Partial-update body for ``PATCH /instruments/{id}``.
 
-    Deliberately narrow: only ``name``, ``current_nav`` / ``nav_as_of``, and a *first*
-    ``isin`` are writable. ``symbol`` / ``asset_class`` / ``currency`` / ``exchange`` are
+    Deliberately narrow: only ``name``, ``current_nav`` / ``nav_as_of``, ``pricing_mode`` and
+    a *first* ``isin`` are writable. ``symbol`` / ``asset_class`` / ``currency`` / ``exchange`` are
     locked at creation — changing ``currency`` would invalidate every historical
     ``fx_rate_to_inr`` stamp (same argument as ``AccountUpdate``). Use
     ``model_dump(exclude_unset=True)`` so an omitted field is left alone while an
@@ -166,6 +184,10 @@ class InstrumentUpdate(BaseModel):
     explicit ``current_nav: null`` (clearing the price clears its valuation date). Sending
     it with an *unchanged* ``current_nav`` is a real edit — correcting the date a price was
     valid for — so it deliberately bypasses the route's idempotency short-circuit.
+
+    ``pricing_mode`` is editable (``market`` is refused by the route for an instrument whose
+    class has no feed, since the stored class and exchange are not in the body). It is a NOT
+    NULL column, so an explicit ``null`` is a 422.
 
     ``isin`` is **write-once**: absent → set it (the importer's fill-if-null rule), already
     set → 422 unless the value matches, delete-and-re-create to change it. It must not ride
@@ -183,11 +205,21 @@ class InstrumentUpdate(BaseModel):
     current_nav: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=8)
     nav_as_of: date_t | None = None
     isin: str | None = Field(default=None, min_length=12, max_length=12)
+    pricing_mode: PricingModeStr | None = None
 
     @field_validator("isin", mode="before")
     @classmethod
     def _norm_isin(cls, v: object) -> object:
         return normalise_isin(v)
+
+    @field_validator("pricing_mode", mode="after")
+    @classmethod
+    def _reject_null_pricing_mode(cls, v: PricingModeStr | None) -> PricingModeStr:
+        # NOT NULL column. An omitted field skips this validator, so ``None`` here is an
+        # explicit null.
+        if v is None:
+            raise ValueError("pricing_mode cannot be cleared")
+        return v
 
     @field_validator("name", mode="after")
     @classmethod
@@ -207,34 +239,6 @@ class InstrumentUpdate(BaseModel):
         return self
 
 
-class NavRefreshSummary(BaseModel):
-    """Response body of ``POST /api/v1/instruments/refresh-navs`` (PRD §F7 / §F9).
-
-    Counts from one snapshot run + PII-safe warnings (instrument ids and public reference
-    data — AMFI scheme names / ISINs, Yahoo tickers — never a merchant or amount).
-
-    ``catalogue_staleness_days`` is the oldest valuation across every **active priced
-    instrument**, exited positions included — a catalogue-hygiene number, deliberately
-    *not* the same as ``PortfolioPerformance.nav_staleness_days``, which folds the same
-    expression over the currently-held set. They can differ by hundreds of days for one
-    user at one instant; the names now say which is which.
-
-    Built from ``nav_snapshot_service.NavRefreshResult`` (``from_attributes``).
-    """
-
-    model_config = ConfigDict(from_attributes=True)
-
-    mf_updated: int
-    equity_updated: int
-    unmatched: int
-    fetch_errors: int
-    stale_skipped: int
-    skipped: int
-    null_nav_count: int
-    catalogue_staleness_days: int | None
-    warnings: list[str]
-
-
 # --------------------------------------------------------------------------- #
 # Investment transactions
 # --------------------------------------------------------------------------- #
@@ -246,7 +250,8 @@ class InvestmentTransactionCreate(BaseModel):
     and the only pair this API writes comes from the dedicated reinvestment route
     (``switch_*`` remains rejected here). ``fx_rate_to_inr`` is **not** a client field — the
     route server-stamps it from the cached FX rate for the instrument's currency
-    (INR → 1, USD → ``rate_on(date)``); ``extra="forbid"`` rejects a body that sends it.
+    (INR → 1, USD → the newest cached rate on or before the date, fetched first if missing);
+    ``extra="forbid"`` rejects a body that sends it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -407,19 +412,25 @@ class HoldingRead(BaseModel):
 
     ``invested_native_paise`` is the remaining FIFO cost basis (acquisition cost
     of the units still held, fees included). ``current_value_native_paise`` and
-    ``unrealized_pnl_native_paise`` are ``null`` when the instrument has no NAV yet.
+    ``unrealized_pnl_native_paise`` are ``null`` when the book has no price for it.
     The ``*_native_paise`` fields are in the instrument's own currency (per-row display);
     the ``*_inr_paise`` fields are the home-currency rollup values (cost basis at each lot's
-    historical rate, current value at the as-of rate). ``current_value_inr_paise`` /
-    ``unrealized_pnl_inr_paise`` are additionally ``null`` for a USD holding with no cached FX
-    rate. For an INR holding the INR fields equal their native counterparts. ``net_units`` /
+    historical rate, current value at the as-of rate, which is the stored rate on or before it,
+    or the rate stamped on the trade before the first stored one). For an INR holding the INR
+    fields equal their native counterparts. ``net_units`` /
     ``avg_cost_native`` / ``current_nav`` are exact decimals serialized as strings.
 
-    ``nav_staleness_days`` is this row's valuation age in calendar days — ``null`` when the
-    holding has no NAV. Server-computed rather than a raw ``nav_updated_at`` stamp so the
-    client never does date arithmetic on a naive timestamp string (see
-    ``holdings_service.compute_holdings``); the client's only job is to compare it against
-    ``schemas.performance.STALENESS_WARN_DAYS``.
+    ``current_nav`` and the current values come from ``PriceBook`` (ADR-0022): ``price_source``
+    is ``market`` (a stored close), ``manual`` (the user's valuation) or ``trade`` (the last
+    trade price, scaled by later bonuses), dated ``price_as_of``. All three are ``null``, with
+    the current values, when the book has no price. ``pricing_mode`` is the
+    instrument's own mode.
+
+    ``nav_staleness_days`` is this row's valuation age in calendar days — ``null`` for a
+    ``trade`` price and for an unvalued holding. Server-computed rather than a raw
+    ``nav_updated_at`` stamp so the client never does date arithmetic on a naive timestamp
+    string (see ``holdings_service.compute_holdings``); the client's only job is to compare it
+    against ``schemas.performance.STALENESS_WARN_DAYS``.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -441,6 +452,9 @@ class HoldingRead(BaseModel):
     price_pnl_inr_paise: int | None = None
     fx_pnl_inr_paise: int | None = None
     nav_staleness_days: int | None
+    price_source: PriceSource | None
+    price_as_of: date_t | None
+    pricing_mode: PricingModeStr
     supports_price_feed: bool
     account_id: int | None = None
 
@@ -455,7 +469,7 @@ class HoldingsResponse(BaseModel):
 # Portfolio summary (computed — XIRR + asset-class allocation; PRD §F8 view 6)
 # --------------------------------------------------------------------------- #
 class AssetClassAllocation(BaseModel):
-    """One asset-class slice of the allocation donut (NAV-bearing holdings only).
+    """One asset-class slice of the allocation donut (valued holdings only).
 
     ``value_paise`` is the summed current value of that class; the client derives
     each slice's share as ``value_paise / Σ value_paise``.
@@ -486,10 +500,11 @@ class HoldingXirr(BaseModel):
 class PortfolioSummary(BaseModel):
     """Response of ``GET /api/v1/portfolio/summary`` (PRD §F8 view 6 / §F9).
 
-    Value / invested / unrealized P&L and ``holdings_count`` cover the NAV-bearing
-    set only (a null-NAV holding contributes ₹0, tallied in ``null_nav_count``).
-    ``fx_unavailable_count`` tallies USD holdings that *are* priced but have no cached FX
-    rate — excluded from the totals and the XIRR, surfaced so the number isn't silently short.
+    Value / invested / unrealized P&L and ``holdings_count`` cover every holding PriceBook
+    values. A holding valued at its last trade price (ADR-0022 rule 4) is inside them, tallied
+    in ``trade_priced_count``. ``fx_unavailable_count`` tallies holdings PriceBook could not
+    value (no price, or a USD price with no FX rate), left out of the totals and the XIRR,
+    surfaced so the number isn't silently short.
     ``xirr`` is the portfolio-wide annualized fraction, ``null`` when unsolvable or < 1 year.
     All money is INR paise (multi-currency rolled up to INR). See ``portfolio_service`` for caveats.
     """
@@ -505,7 +520,7 @@ class PortfolioSummary(BaseModel):
     hpr: float | None = None
     duration_days: int | None = None
     holdings_count: int
-    null_nav_count: int
+    trade_priced_count: int
     fx_unavailable_count: int
     allocations: list[AssetClassAllocation]
     holding_xirr: list[HoldingXirr]

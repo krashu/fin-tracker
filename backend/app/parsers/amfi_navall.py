@@ -1,7 +1,7 @@
 """AMFI NAVAll parser (PRD §F7 — mutual-fund NAV snapshot).
 
 Pure: ``bytes`` → ``list[AmfiNavRow]`` + per-row skip warnings. No DB, no logging,
-no network — the caller (``nav_snapshot_service``) fetches the file and owns I/O.
+no network — the caller (the price sync's AMFI source) fetches the file and owns I/O.
 
 AMFI publishes every open-/closed-ended scheme's latest NAV as one semicolon-delimited
 text file (``portal.amfiindia.com/spages/NAVAll.txt``). The layout is hierarchical:
@@ -19,25 +19,30 @@ field is a numeric scheme code. The header, blank lines, category headers, and A
 headers all fail that test and are skipped — no fragile section-state machine needed.
 
 **Two ISIN columns.** Field 2 is the growth/payout ISIN, field 3 the dividend-reinvestment
-ISIN (often ``-``). A holding's ISIN may be either, so the snapshot service indexes both.
+ISIN (often ``-``). A holding's ISIN may be either, so the index covers both.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from app.parsers.base import ParserError
 
-_NAV_DATE_FORMAT = "%d-%b-%Y"
+_MONTHS = {
+    m: i
+    for i, m in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
+    )
+}
 
 
 class AmfiParseError(ParserError):
     """File-level AMFI NAVAll failure: bad encoding or zero usable NAV rows.
 
-    Maps to HTTP 422 at the route; the snapshot service treats it like a fetch
-    failure (MF NAVs left untouched), distinct from a per-row skip warning.
+    The price sync's AMFI source treats it like a fetch failure, distinct from a
+    per-row skip warning.
     """
 
 
@@ -52,6 +57,33 @@ class AmfiNavRow:
     scheme_name: str
     nav: Decimal
     nav_date: date
+
+
+@dataclass(frozen=True, slots=True)
+class AmfiIndex:
+    """NAVAll rows looked up by ISIN or scheme code.
+
+    ``ambiguous`` holds the ISINs withheld from ``by_isin`` because more than one scheme
+    code carries them.
+    """
+
+    by_isin: dict[str, AmfiNavRow]
+    by_code: dict[str, AmfiNavRow]
+    ambiguous: frozenset[str]
+
+
+def _parse_nav_date(raw: str) -> date | None:
+    """``06-Mar-2026`` -> date. By hand, because ``%b`` follows the process locale."""
+    parts = raw.strip().split("-")
+    if len(parts) != 3:
+        return None
+    day, month, year = parts
+    if len(year) != 4 or month.lower() not in _MONTHS:
+        return None
+    try:
+        return date(int(year), _MONTHS[month.lower()], int(day))
+    except ValueError:
+        return None
 
 
 def _isin_or_none(cell: str) -> str | None:
@@ -110,10 +142,13 @@ def parse_navall(raw: bytes) -> tuple[list[AmfiNavRow], list[str]]:
         except InvalidOperation:
             warnings.append(f"scheme {scheme_code}: non-numeric NAV")
             continue
+        # Check is_finite first: ordering comparisons on a NaN Decimal raise.
+        if not nav.is_finite() or nav <= 0:
+            warnings.append(f"scheme {scheme_code}: NAV is not a positive number")
+            continue
 
-        try:
-            nav_date = datetime.strptime(date_raw, _NAV_DATE_FORMAT).date()
-        except ValueError:
+        nav_date = _parse_nav_date(date_raw)
+        if nav_date is None:
             warnings.append(f"scheme {scheme_code}: unparseable date")
             continue
 
@@ -131,3 +166,31 @@ def parse_navall(raw: bytes) -> tuple[list[AmfiNavRow], list[str]]:
     if not rows:
         raise AmfiParseError("no NAV rows found in AMFI NAVAll body")
     return rows, warnings
+
+
+def build_isin_index(rows: list[AmfiNavRow]) -> AmfiIndex:
+    """Index rows by ISIN over BOTH ISIN columns, and by scheme code.
+
+    A holding's ISIN can be either. If one ISIN maps to two or more distinct scheme codes,
+    whatever their NAVs, withhold it from ``by_isin`` and list it in ``ambiguous``: a holding
+    matching it gets no price rather than a coin-flip one (ADR-0022 rule 21). The same scheme
+    code repeated, or listed under both ISIN columns, keeps one row.
+    """
+    by_isin: dict[str, AmfiNavRow] = {}
+    ambiguous: set[str] = set()
+    for row in rows:
+        for isin in (row.isin_growth, row.isin_reinvest):
+            if isin is None:
+                continue
+            existing = by_isin.get(isin)
+            if existing is not None and existing.scheme_code != row.scheme_code:
+                ambiguous.add(isin)
+            else:
+                by_isin[isin] = row
+    for isin in ambiguous:
+        del by_isin[isin]
+    return AmfiIndex(
+        by_isin=by_isin,
+        by_code={row.scheme_code: row for row in rows},
+        ambiguous=frozenset(ambiguous),
+    )

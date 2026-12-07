@@ -12,7 +12,11 @@ to this cookie decode is what turned the app multi-user without touching a singl
 router signature. :data:`CurrentUser` loads the full row for the handful of
 handlers that need more than the id (from the session's identity map, so no
 second query). :data:`NonGuestUserId` additionally refuses guests (403) on the
-file-upload routes (ADR-0003 rule 15).
+file-upload routes (ADR-0003 rule 15). :data:`FxFetcherDep` is the FX fetcher a write
+route uses to fill missing ``fx_rates`` before stamping a USD row, and
+:data:`PriceSchedulerDep` is the process's price scheduler (``None`` when the schedule is
+``off``), which a write route nudges after a commit that adds a tracked instrument
+(ADR-0022 rules 6 and 14).
 """
 
 from __future__ import annotations
@@ -27,8 +31,29 @@ from app.core import clock
 from app.core.db import get_db
 from app.core.security import ACCESS_COOKIE_NAME, decode_access_token
 from app.models import User
+from app.services.fx_service import FxFetcher, http_fx_fetcher
+from app.services.market_pricing.scheduler import PriceScheduler
 
 SessionDep = Annotated[Session, Depends(get_db)]
+
+
+def get_fx_fetcher() -> FxFetcher:
+    """The fetcher a write route uses to fill missing ``fx_rates`` before stamping a USD row
+    (ADR-0022 rule 6). A dependency so tests override it and no test reaches the network."""
+    return http_fx_fetcher
+
+
+FxFetcherDep = Annotated[FxFetcher, Depends(get_fx_fetcher)]
+
+
+def get_price_scheduler(request: Request) -> PriceScheduler | None:
+    """The process's price scheduler (ADR-0022), or ``None`` when ``PRICE_REFRESH_MODE=off``.
+    A dependency so tests install a fake or a scheduler with a fake run."""
+    scheduler: PriceScheduler | None = getattr(request.app.state, "price_scheduler", None)
+    return scheduler
+
+
+PriceSchedulerDep = Annotated[PriceScheduler | None, Depends(get_price_scheduler)]
 
 _UNAUTHENTICATED = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,

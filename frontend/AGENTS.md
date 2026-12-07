@@ -29,7 +29,7 @@ Conventions for `frontend/`. Universal invariants and root boundaries apply.
 
 ### State & Manual Invalidation
 
-- **TanStack Query:** Components call `useQuery` directly with shared key conventions; there are no `use*` query hooks. Config defaults in `components/providers.tsx`: `staleTime: 30_000`, `refetchOnWindowFocus: false`.
+- **TanStack Query:** Components call `useQuery` directly with shared key conventions; a `use*` hook wraps a query only where several components share it (`usePriceStatus` in `lib/queries/prices.ts`, `useAvailableYears`, `usePortfolioTimeseries`). Config defaults in `components/providers.tsx`: `staleTime: 30_000`, `refetchOnWindowFocus: false`.
 - **Manual Invalidation:** Data does not refetch automatically. Mutations must call the dedicated invalidation contract functions in `lib/queries/invalidate.ts` (e.g. `invalidateRules`).
 
 ### API Client & Hand-Mirrored Types

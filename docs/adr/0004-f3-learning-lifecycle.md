@@ -48,10 +48,12 @@ the rule count measure current health: rules and suggestions pointing at archive
 5. **A row the server defaulted at commit does not teach a category.** A spend row whose category is
    null or archived at commit lands on the spend [fallback category](../../GLOSSARY.md#categories)
    ("Other", ADR-0012, which always exists); its labels still teach. A cashback credit committed still
-   in the spend "Cashback" its merchant text pre-filled (ADR-0013) is a server default too. —
-   *Enforced by*: service ·
+   in the spend "Cashback" its merchant text pre-filled (ADR-0013) is a server default too, and so is
+   a demat AMC or DP charge committed still in the "Bank & Card Fees" its merchant text pre-filled
+   (ADR-0011 rule 14). — *Enforced by*: service ·
    *Locked by*: `tests/api/test_imports_review.py::test_commit_defaults_archived_category_row_to_other`,
-   `::test_commit_keeps_the_cashback_prefill_and_does_not_teach_it`
+   `::test_commit_keeps_the_cashback_prefill_and_does_not_teach_it`,
+   `::test_commit_keeps_the_fee_prefill_and_does_not_teach_it`
 6. **Income and transfer rows never teach**, judged on the type after the F4a flip at commit and after
    the update at PATCH. — *Enforced by*: service ·
    *Locked by*: `tests/api/test_transactions.py::test_post_income_with_category_does_not_learn`,
@@ -125,3 +127,6 @@ can never prefill again, because its category is archived, is not a rule the use
 - 2026-11-15 — Amended rule 5: a cashback credit committed still in its keyword-prefilled Cashback
   category does not teach, since the server chose it, not the user (ADR-0013).
 - 2026-11-17 — Amended rule 8: prefill never puts a category on a flagged card-bill debit, so a rule learned from one bill never decides the next (ADR-0002 rule 7b, A76).
+- 2026-12-06 — Amended rule 5: a demat AMC or DP charge committed still in its keyword-prefilled
+  "Bank & Card Fees" does not teach, so the broker its narration names is never keyed to fees
+  (ADR-0011 rule 14).

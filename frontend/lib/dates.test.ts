@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   monthKey,
   monthRange,
+  parseUtcInstant,
   thisMonthAnchor,
   toLocalYMD,
   trailingWeeksWindow,
@@ -70,5 +71,22 @@ describe("trailingWeeksWindow", () => {
     expect(window.end).toBe("2026-06-17");
     // Monday of that week is 2026-06-15. 2 weeks back is 2026-06-01.
     expect(window.start).toBe("2026-06-01");
+  });
+});
+
+describe("parseUtcInstant", () => {
+  it("reads a naive backend instant as UTC, not local time", () => {
+    expect(parseUtcInstant("2026-06-24T06:00:01").toISOString()).toBe(
+      "2026-06-24T06:00:01.000Z",
+    );
+  });
+
+  it("leaves a string that already has an offset alone", () => {
+    expect(parseUtcInstant("2026-06-24T06:00:01Z").toISOString()).toBe(
+      "2026-06-24T06:00:01.000Z",
+    );
+    expect(parseUtcInstant("2026-06-24T11:30:01+05:30").toISOString()).toBe(
+      "2026-06-24T06:00:01.000Z",
+    );
   });
 });

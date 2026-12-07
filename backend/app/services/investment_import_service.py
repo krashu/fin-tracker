@@ -25,24 +25,26 @@ Decisions locked for this slice:
   is still NULL; an existing non-null value is never overwritten (single-user).
 * **FX is server-stamped at ingest.** Each row's ``fx_rate_to_inr`` is resolved via
   :func:`app.services.fx_service.resolve_fx_rate_to_inr` (INR → exact 1, the byte-identical
-  no-op; USD → the historical ``rate_on(date)``). A USD row with **no** cached rate at-or-before
-  its date is **rejected** (a counted warning), never stamped 1 — mis-stamping would silently
-  corrupt the INR rollup — and an instrument the file created only for rejected rows is not
-  kept.
+  no-op; USD → the newest cached rate on or before the date). Before the first INSERT the
+  import fetches the missing ``fx_rates`` dates for its USD rows in one request (ADR-0022
+  rule 6). A USD row with **no** usable rate — none at-or-before its date, or, after a failed
+  fetch, one more than 4 days older — is **rejected** (a counted warning), never stamped 1 or
+  with a stale rate — mis-stamping would silently corrupt the INR rollup — and an instrument
+  the file created only for rejected rows is not kept.
 * **Idempotent re-import, retryable on FX-reject or a refused instrument.** Identical
   re-upload short-circuits on ``source_file_hash`` — but an import with any **rejected row**
   or **refused instrument** does not mark the batch ``completed`` (the state the
   short-circuit matches). Note the status keys on those only: parse and validation warnings
   do not block ``completed``, so a batch can be ``completed`` and still carry warnings. If
   any row was FX-rejected, or an instrument refused (below), the batch is left
-  ``failed`` (its "needs user attention" sense) so a re-upload after ``POST /fx/refresh``
+  ``failed`` (its "needs user attention" sense) so a re-upload once FX is reachable
   reprocesses; per-row
   ``fingerprint`` dedup makes the already-imported rows no-ops. The fingerprint hashes the
   **resolved instrument_id** (not the symbol string), so case/ticker drift can't double-count,
   and is FX-free (the rate is a derived stamp, not identity) so a re-import after a rate backfill
   still dedups cleanly.
-* **Row-level dedup is a per-fingerprint multiset difference, not set membership** (ADR-0006,
-  migration 0027). The hash carries identity only; multiplicity lives in
+* **Row-level dedup is a per-fingerprint multiset difference, not set membership** (ADR-0006).
+  The hash carries identity only; multiplicity lives in
   ``InvestmentTransaction.occurrence``. So two identical same-day lumpsum buys of one fund — or
   two same-day SIP instalments across folios resolving to one instrument — both import, as
   occurrences 0 and 1, instead of the second being silently dropped as a duplicate. Re-upload
@@ -87,7 +89,7 @@ from app.core.log_config import get_logger
 from app.models import ImportBatch, Instrument, InvestmentAccount, InvestmentTransaction
 from app.models.instrument import AssetClassStr
 from app.parsers import ParsedInvestmentRow, parse_investment_csv
-from app.services.fx_service import resolve_fx_rate_to_inr
+from app.services.fx_service import FxFetcher, ensure_fx_rates, resolve_fx_rate_to_inr
 from app.services.holdings_service import OversellError, rebuild_realised_lots
 from app.services.investment_account_service import get_or_create_default_investment_account
 from app.services.occurrence import OccurrenceAllocator
@@ -112,6 +114,10 @@ class InvestmentImportResult:
     already_imported: bool
 
 
+class InvestmentAccountNotFoundError(ValueError):
+    """The target investment account is missing, another user's, or inactive."""
+
+
 def import_investment_csv(
     *,
     user_id: UUID,
@@ -119,12 +125,15 @@ def import_investment_csv(
     default_asset_class: AssetClassStr,
     session: Session,
     account_id: int | None = None,
+    fx_fetcher: FxFetcher | None = None,
 ) -> InvestmentImportResult:
     """Parse a canonical investment CSV, then persist via the shared core.
 
     Thin wrapper: hash the bytes, **parse first** (a parse error raises before any batch row
     is created), then hand the rows to :func:`persist_investment_rows`. ``default_asset_class``
     (picked by the user in the upload form) applies to rows without an ``asset_class`` column.
+    ``fx_fetcher`` (ADR-0022 rule 6) fills missing ``fx_rates`` dates before USD rows are
+    stamped; ``None`` fetches nothing.
 
     Raises:
         CSVParseError: propagated from :func:`parse_investment_csv` (bad file, missing
@@ -140,6 +149,7 @@ def import_investment_csv(
         parser_name=_PARSER_NAME,
         source_file_hash=source_file_hash,
         account_id=account_id,
+        fx_fetcher=fx_fetcher,
     )
 
 
@@ -156,6 +166,7 @@ def persist_investment_rows(
     parser_name: str,
     source_file_hash: str,
     account_id: int | None = None,
+    fx_fetcher: FxFetcher | None = None,
 ) -> InvestmentImportResult:
     """Persist already-parsed rows: hash short-circuit → validate → upsert → dedup → stamp FX.
 
@@ -166,6 +177,18 @@ def persist_investment_rows(
     deliberately NOT the ``rows_rejected`` in the ``import_completed`` event below, which
     excludes the parse skips so its counts satisfy ``rows_in == imported + skipped + rejected``.
     """
+    # Resolve the account first, so a bad pick is a 422 even on a same-file re-upload.
+    if account_id is not None:
+        acc = session.scalar(
+            select(InvestmentAccount).where(
+                InvestmentAccount.id == account_id,
+                InvestmentAccount.user_id == user_id,
+                InvestmentAccount.is_active.is_(True),
+            )
+        )
+        if acc is None:
+            raise InvestmentAccountNotFoundError("investment account not found or inactive")
+
     existing_batch = session.scalar(
         select(ImportBatch).where(
             ImportBatch.user_id == user_id,
@@ -203,6 +226,14 @@ def persist_investment_rows(
             already_imported=True,
         )
 
+    # Fetch missing FX dates now, before the first INSERT: an INSERT takes the SQLite write
+    # lock and holds it until the route commits, and the fetch can wait on the network for
+    # seconds. One request per import, over the dates of the USD rows (ADR-0022 rule 6).
+    usd_dates = {row.date for row in rows if row.currency != "INR"}
+    fetch_failed = False
+    if fx_fetcher is not None and usd_dates:
+        fetch_failed = not ensure_fx_rates(session, dates=usd_dates, fetcher=fx_fetcher)
+
     batch = ImportBatch(
         user_id=user_id,
         account_id=None,
@@ -217,16 +248,7 @@ def persist_investment_rows(
     # instrument (unlike CAS, the rows are the only instrument source here). FX rejects
     # and refusals are swept after the coverage check instead.
     if account_id is not None:
-        acc = session.scalar(
-            select(InvestmentAccount).where(
-                InvestmentAccount.id == account_id,
-                InvestmentAccount.user_id == user_id,
-                InvestmentAccount.is_active.is_(True),
-            )
-        )
-        if acc is None:
-            raise ValueError("investment account not found or inactive")
-        resolved_account_id = acc.id
+        resolved_account_id = account_id
     else:
         resolved_account_id = get_or_create_default_investment_account(session, user_id=user_id).id
 
@@ -241,6 +263,7 @@ def persist_investment_rows(
         batch_id=batch.id,
         rows=valid_rows,
         instruments_by_key=instruments_by_key,
+        fetch_failed=fetch_failed,
     )
     # One flush for the whole file, so ids follow file order (ADR-0015 rule 3).
     session.flush()
@@ -314,8 +337,8 @@ def persist_investment_rows(
     # sell, is what needs attention. Either leaves the batch ``failed`` (its documented "needs
     # user attention" sense) and the next upload of the fixed file reprocesses (per-row
     # fingerprint dedup makes the already-imported rows no-ops). An FX-reject is transient
-    # (fixable by POST /fx/refresh); a refused instrument needs a corrected CSV, but the
-    # reprocess-on-reupload handling is the same.
+    # (fixable by re-uploading once FX is reachable); a refused instrument needs a corrected
+    # CSV, but the reprocess-on-reupload handling is the same.
     # No dedicated "partial" status: it would cost a CHECK-altering table rebuild for a field that
     # is purely informational, and a retry leaves a lingering non-completed batch either way.
     batch.status = "failed" if fx_rejected or refused_rows else "completed"
@@ -481,6 +504,7 @@ def _persist_txns(
     batch_id: int,
     rows: list[ParsedInvestmentRow],
     instruments_by_key: dict[tuple[str, str], Instrument],
+    fetch_failed: bool = False,
 ) -> tuple[
     int,
     int,
@@ -495,6 +519,10 @@ def _persist_txns(
     after one flush. The dedup check runs **before** FX resolution so an already-imported row
     is a clean ``skipped_dupe`` even when rates are currently unavailable (it was stamped on
     its first, successful import).
+
+    ``fetch_failed`` is the result of the import's one :func:`ensure_fx_rates` call, which
+    the caller makes before its first INSERT so the HTTP request never runs under the SQLite
+    write lock (ADR-0022 rule 6).
     """
     # Prefetch, per (instrument_id, fingerprint), HOW MANY rows already exist and the
     # highest occurrence in use — the row loop then does a multiset difference
@@ -556,14 +584,17 @@ def _persist_txns(
         if occurrence is None:
             skipped_dupe += 1
             continue
-        rate = resolve_fx_rate_to_inr(session, currency=inst.currency, on=row.date)
+        rate = resolve_fx_rate_to_inr(
+            session, currency=inst.currency, on=row.date, fetch_failed=fetch_failed
+        )
         if rate is None:
-            # USD row with no cached rate at-or-before its date — reject, don't mis-stamp.
+            # USD row with no usable rate for its date (ADR-0022 rule 6) — reject, don't
+            # mis-stamp.
             fx_rejected.append(
                 (
                     row.line_no,
-                    f"row {row.line_no}: no USD/INR rate on or before "
-                    f"{row.date.isoformat()} — run POST /fx/refresh and retry",
+                    f"row {row.line_no}: FX for {row.date.isoformat()} isn't available yet; "
+                    "check the network or the proxy and retry",
                 )
             )
             continue
@@ -665,7 +696,7 @@ def _fingerprint(*, instrument_id: int, row: ParsedInvestmentRow) -> str:
     hash and differ by ``InvestmentTransaction.occurrence`` (ADR-0006 rule 3).
 
     The ``\\x1f`` separator (ASCII Unit Separator) is ADR-0006's project-wide
-    convention, applied here by migration 0027. Concatenating the fields left
+    convention. Concatenating the fields left
     ``amount_native_paise | units_scaled`` ambiguous — two variable-length
     non-negative ints — so ``amount=12, units_scaled=345`` hashed identically to
     ``amount=123, units_scaled=45``. ``\\x1f`` is provably absent from all five

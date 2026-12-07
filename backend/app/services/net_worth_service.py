@@ -5,7 +5,8 @@ Provides:
    Consolidates three distinct historical balance feeds:
    - Liquid cash & bank accounts (opening balances + non-investment cashflows,
      overdrafts reduce net worth)
-   - Investment portfolio daily valuation from portfolio_daily_snapshots & forward-sweep
+   - Investment portfolio daily valuation: a forward sweep that values each position through
+     PriceBook (ADR-0022), so today's total agrees with the portfolio chart and holdings
    - Peer debts (Khatabook ADR-0017: net receivables add to assets,
      net payables count as liabilities)
    - Credit cards strictly excluded from net worth liability clamp (PRD §F8 View 4)
@@ -24,6 +25,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import and_, case, func, literal, or_, select
@@ -36,9 +38,8 @@ from app.models.account import Account
 from app.models.category import Category
 from app.models.instrument import Instrument
 from app.models.investment_transaction import InvestmentTransaction
-from app.models.market_pricing import MarketInstrument
+from app.models.peer_contact import PeerContact
 from app.models.peer_entry import PeerEntry
-from app.models.portfolio_daily_snapshot import PortfolioDailySnapshot
 from app.models.transaction import Transaction
 from app.schemas.net_worth import (
     AssetCategoryBreakdown,
@@ -58,15 +59,12 @@ from app.services.category_service import (
     investment_transfer_category_ids,
     load_user_categories,
 )
-from app.services.market_pricing import filled_series, get_instrument
-from app.services.portfolio_analytics_service import (
-    instrument_to_price_key,
-    load_user_trades,
-)
+from app.services.market_pricing import PriceBook
+from app.services.portfolio_analytics_service import load_user_trades
 
 logger = get_logger(__name__)
 
-_EPS = 1e-9
+_UNITS_EPS = Decimal("1e-9")
 
 
 def _map_asset_class_category(asset_class: str) -> str:
@@ -107,98 +105,58 @@ def _compute_investment_forward_sweep(
     session: Session,
     user_id: UUID,
     end_date: date,
-) -> tuple[dict[date, _DailyInvestments], dict[date, int]]:
-    """Run an investment forward sweep and return daily asset-class breakdown and total values.
+) -> dict[date, _DailyInvestments]:
+    """Value the user's positions on each day from the first trade to ``end_date``.
 
-    Returns:
-    - breakdown_by_date: dict[date, _DailyInvestments]
-    - snapshot_totals_by_date: dict[date, int] (from portfolio_daily_snapshots if any)
+    Every position is priced by one ``PriceBook`` keyed by instrument id (ADR-0022 rules 4, 5, 7):
+    market close, then manual valuation, then trade price, USD at that day's FX. A position the
+    book cannot price counts as 0 and is logged once as ``valuation_missing``. The breakdown
+    buckets by ``Instrument.asset_class``.
     """
-    # 1. Read existing snapshots if already persisted in portfolio_daily_snapshots
-    snapshot_stmt = (
-        select(PortfolioDailySnapshot.snapshot_date, PortfolioDailySnapshot.portfolio_value_paise)
-        .where(
-            PortfolioDailySnapshot.user_id == user_id,
-            PortfolioDailySnapshot.scope_type == "all",
-            PortfolioDailySnapshot.scope_id == 0,
-            PortfolioDailySnapshot.snapshot_date <= end_date,
-        )
-        .order_by(PortfolioDailySnapshot.snapshot_date.asc())
-    )
-    snapshot_totals: dict[date, int] = {
-        row[0]: int(row[1]) for row in session.execute(snapshot_stmt).all()
-    }
-
-    # 2. Load user instruments to map price_key -> asset_class category
-    inst_stmt = select(Instrument).where(Instrument.user_id == user_id)
-    user_insts = session.scalars(inst_stmt).all()
-    if not user_insts:
-        return {}, snapshot_totals
-
-    key_to_cat: dict[str, str] = {}
-    for inst in user_insts:
-        key = instrument_to_price_key(inst)
-        key_to_cat[key] = _map_asset_class_category(inst.asset_class)
-
     trades = load_user_trades(session, user_id, scope_type="all", scope_id=0)
     valid_trades = [t for t in trades if t.trade_date <= end_date]
     if not valid_trades:
-        return {}, snapshot_totals
+        return {}
 
     start_date = min(t.trade_date for t in valid_trades)
-    distinct_keys = sorted({t.price_key for t in valid_trades})
-    all_keys = set(distinct_keys)
-    all_keys.add("FX:USDINR")
-
-    instruments: dict[str, MarketInstrument] = {}
-    prices_by_key: dict[str, dict[date, float]] = {}
-
-    for key in all_keys:
-        inst_market = get_instrument(session, key)
-        if inst_market is None:
-            continue
-        instruments[key] = inst_market
-        series = filled_series(session, inst_market.id, start_date, end_date)
-        prices_by_key[key] = {p.day: p.nav_micros / 10_000.0 for p in series}
-
-    # Fallback to trade price
-    last_trade_price: dict[str, float] = {}
-    for t in sorted(valid_trades, key=lambda x: x.trade_date):
-        if abs(t.units) > _EPS:
-            last_trade_price[t.price_key] = abs(t.amount / t.units)
-
-    fx_series = prices_by_key.get("FX:USDINR", {})
+    instruments = session.scalars(
+        select(Instrument).where(
+            Instrument.user_id == user_id,
+            Instrument.id.in_({t.instrument_id for t in valid_trades}),
+        )
+    ).all()
+    book = PriceBook.load(
+        session, user_id=user_id, instruments=instruments, start=start_date, end=end_date
+    )
+    category_by_id = {i.id: _map_asset_class_category(i.asset_class) for i in instruments}
 
     trades_by_date: dict[date, list] = defaultdict(list)
     for t in valid_trades:
         trades_by_date[t.trade_date].append(t)
 
-    current_units: dict[str, float] = defaultdict(float)
+    current_units: dict[int, Decimal] = defaultdict(Decimal)
+    unvalued: set[int] = set()  # warned once per instrument, not once per day
     breakdown_by_date: dict[date, _DailyInvestments] = {}
 
     curr_day = start_date
     one_day = timedelta(days=1)
 
     while curr_day <= end_date:
-        if curr_day in trades_by_date:
-            for t in trades_by_date[curr_day]:
-                current_units[t.price_key] += t.units
+        for t in trades_by_date.get(curr_day, ()):
+            current_units[t.instrument_id] += Decimal(str(t.units))
 
         day_breakdown = _DailyInvestments()
-        for key, units in current_units.items():
-            if abs(units) <= _EPS:
+        for instrument_id, units in current_units.items():
+            if abs(units) <= _UNITS_EPS:
                 continue
-            pr = prices_by_key.get(key, {}).get(curr_day)
-            if pr is None:
-                pr = last_trade_price.get(key, 0.0)
-
-            inst_obj = instruments.get(key)
-            if inst_obj is not None and inst_obj.currency == "USD":
-                fx = fx_series.get(curr_day, 84.0)
-                pr = pr * fx
-
-            val_paise = int(round(units * pr * 100))
-            cat = key_to_cat.get(key, "gold")
+            valuation = book.value_on(instrument_id, curr_day)
+            if valuation is None:
+                if instrument_id not in unvalued:
+                    unvalued.add(instrument_id)
+                    logger.warning("valuation_missing", instrument_id=instrument_id, day=curr_day)
+                continue
+            _, val_paise = valuation.value_paise(units)
+            cat = category_by_id.get(instrument_id, "gold")
             if cat == "indian_equity":
                 day_breakdown.indian_equity_paise += val_paise
             elif cat == "indian_mf":
@@ -210,25 +168,10 @@ def _compute_investment_forward_sweep(
             elif cat == "gold":
                 day_breakdown.gold_paise += val_paise
 
-        # Reconcile with snapshot total if available and breakdown has entries
-        if curr_day in snapshot_totals:
-            snap_total = snapshot_totals[curr_day]
-            calc_total = day_breakdown.total_paise
-            if calc_total != snap_total and calc_total > 0:
-                # Slight market pricing vs snapshot delta: scale proportionally or adjust dominant
-                scale = snap_total / calc_total
-                day_breakdown.indian_equity_paise = int(
-                    round(day_breakdown.indian_equity_paise * scale)
-                )
-                day_breakdown.indian_mf_paise = int(round(day_breakdown.indian_mf_paise * scale))
-                day_breakdown.us_equity_paise = int(round(day_breakdown.us_equity_paise * scale))
-                day_breakdown.debt_fd_paise = int(round(day_breakdown.debt_fd_paise * scale))
-                day_breakdown.gold_paise = int(round(day_breakdown.gold_paise * scale))
-
         breakdown_by_date[curr_day] = day_breakdown
         curr_day += one_day
 
-    return breakdown_by_date, snapshot_totals
+    return breakdown_by_date
 
 
 def compute_net_worth_timeline(
@@ -294,15 +237,6 @@ def compute_net_worth_timeline(
         if earliest_peer:
             dates.append(earliest_peer)
 
-        earliest_snap = session.scalar(
-            select(PortfolioDailySnapshot.snapshot_date)
-            .where(PortfolioDailySnapshot.user_id == user_id)
-            .order_by(PortfolioDailySnapshot.snapshot_date.asc())
-            .limit(1)
-        )
-        if earliest_snap:
-            dates.append(earliest_snap)
-
         start_date = min(dates) if dates else (end_date - timedelta(days=30))
 
     if start_date > end_date:
@@ -339,9 +273,19 @@ def compute_net_worth_timeline(
             bank_deltas_by_date[txn_date] += int(amount_paise)
 
     # 3. Peer Debts (Khatabook) feed
+    # Archived contacts are hidden everywhere else (ADR-0017 rule 9: get_peer_summary, the
+    # dashboard), so net worth leaves them out too rather than disagreeing with those screens.
     peer_stmt = (
         select(PeerEntry.contact_id, PeerEntry.date, PeerEntry.amount_paise, PeerEntry.direction)
-        .where(PeerEntry.user_id == user_id, PeerEntry.date <= end_date)
+        .join(
+            PeerContact,
+            and_(PeerContact.id == PeerEntry.contact_id, PeerContact.user_id == PeerEntry.user_id),
+        )
+        .where(
+            PeerEntry.user_id == user_id,
+            PeerEntry.date <= end_date,
+            PeerContact.archived_at.is_(None),
+        )
         .order_by(PeerEntry.date.asc())
     )
     all_peer_entries = session.execute(peer_stmt).all()
@@ -360,39 +304,7 @@ def compute_net_worth_timeline(
             peer_entries_by_date[entry_date].append((contact_id, amt, direction))
 
     # 4. Investment Portfolio feed
-    inv_breakdown_by_date, snap_totals = _compute_investment_forward_sweep(
-        session, user_id, end_date
-    )
-
-    # Live holdings anchor for today and future dates:
-    # Eliminates pricing divergence between live Instrument.current_nav and historical quotes.
-    live_today_breakdown: _DailyInvestments | None = None
-    today_dt = clock.today()
-    if end_date >= today_dt:
-        try:
-            from app.services.fx_service import latest_rate
-            from app.services.holdings_service import compute_holdings
-
-            usd_inr = latest_rate(session)
-            live_holdings = compute_holdings(session, user_id=user_id, usd_inr_rate=usd_inr)
-            b = _DailyInvestments()
-            for h in live_holdings:
-                val = h.current_value_inr_paise or 0
-                cat = _map_asset_class_category(h.asset_class)
-                if cat == "indian_equity":
-                    b.indian_equity_paise += val
-                elif cat == "indian_mf":
-                    b.indian_mf_paise += val
-                elif cat == "us_equity":
-                    b.us_equity_paise += val
-                elif cat == "debt_fd":
-                    b.debt_fd_paise += val
-                elif cat == "gold":
-                    b.gold_paise += val
-            if b.total_paise > 0:
-                live_today_breakdown = b
-        except Exception:
-            live_today_breakdown = None
+    inv_breakdown_by_date = _compute_investment_forward_sweep(session, user_id, end_date)
 
     # 5. Daily forward sweep from start_date to end_date
     curr_bank_cash = bank_cash_prior_to_start
@@ -416,11 +328,7 @@ def compute_net_worth_timeline(
         peer_rec = sum(b for b in contact_balances.values() if b > 0)
         peer_pay = sum(-b for b in contact_balances.values() if b < 0)
 
-        # Investment breakdown: for today and forward, prioritize authoritative live NAVs
-        if curr_day >= today_dt and live_today_breakdown is not None:
-            inv_day = live_today_breakdown
-        else:
-            inv_day = inv_breakdown_by_date.get(curr_day, _DailyInvestments())
+        inv_day = inv_breakdown_by_date.get(curr_day, _DailyInvestments())
         ie_paise = inv_day.indian_equity_paise
         imf_paise = inv_day.indian_mf_paise
         ue_paise = inv_day.us_equity_paise
@@ -428,9 +336,6 @@ def compute_net_worth_timeline(
         gold_paise = inv_day.gold_paise
 
         inv_total = ie_paise + imf_paise + ue_paise + df_paise + gold_paise
-        if inv_total == 0 and curr_day in snap_totals:
-            inv_total = snap_totals[curr_day]
-            imf_paise = inv_total
 
         # Liquid cash overdraft handling: overdrafts count as liabilities
         liquid_asset = max(0, curr_bank_cash)

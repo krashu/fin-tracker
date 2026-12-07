@@ -3,20 +3,22 @@
     GET https://api.mfapi.in/mf/{amfi_code}
     GET https://api.mfapi.in/mf/{amfi_code}?startDate=YYYY-MM-DD&endDate=YYYY-MM-DD
 
-    {"meta": {...}, "data": [{"date": "20-11-2026", "nav": "85.12340"}, ...], "status": "SUCCESS"}
-
-Dates are DD-MM-YYYY, newest first. An unknown code returns an empty ``data`` list.
+Payloads parse in ``app.parsers.mfapi``. An unknown code, and a date range without NAVs,
+both return an empty ``data`` list.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date
 
 import httpx
 
+from app.core import clock
+from app.parsers import MfApiNoData, MfApiParseError, parse_mfapi_navs
+
 from ..money import to_micros
-from .base import FetchResult, InstrumentNotFound, PricePoint, http_get, json_body
+from .base import FetchResult, InstrumentNotFound, PricePoint, TransientUpstreamError, http_get
 
 
 class MfApiProvider:
@@ -25,8 +27,8 @@ class MfApiProvider:
     def __init__(
         self,
         client: httpx.Client,
-        base_url: str = "https://api.mfapi.in",
-        today: Callable[[], date] = date.today,
+        base_url: str = "https://api.mfapi.in/mf",
+        today: Callable[[], date] = clock.today,
     ) -> None:
         self._client = client
         self._base_url = base_url.rstrip("/")
@@ -36,23 +38,24 @@ class MfApiProvider:
         params = None
         if start is not None:
             params = {"startDate": start.isoformat(), "endDate": self._today().isoformat()}
-        body = json_body(http_get(self._client, f"{self._base_url}/mf/{symbol}", params=params))
+        response = http_get(self._client, f"{self._base_url}/{symbol}", params=params)
 
-        by_day: dict[date, int] = {}
-        for row in body.get("data") or []:
-            try:
-                day = datetime.strptime(row["date"], "%d-%m-%Y").date()
-                value = to_micros(row["nav"])
-            except (KeyError, TypeError, ValueError):
-                continue  # one bad row must not lose the series
-            if value <= 0:
-                continue
+        try:
+            rows, _warnings = parse_mfapi_navs(response.content)
+        except MfApiNoData:
+            if start is None:
+                raise InstrumentNotFound(f"mfapi has no NAV data for scheme {symbol}") from None
+            return FetchResult(points=[], currency="INR")
+        except MfApiParseError as exc:
+            raise TransientUpstreamError(
+                f"mfapi body unusable: {exc}", category="upstream"
+            ) from exc
+
+        by_day = {
+            row.nav_date: to_micros(row.nav)
+            for row in rows
             # The range filter is re-applied here in case the server ignores it.
-            if start is not None and day < start:
-                continue
-            by_day[day] = value
-
-        if not by_day and start is None:
-            raise InstrumentNotFound(f"mfapi has no NAV data for scheme {symbol}")
-        points = [PricePoint(day, by_day[day]) for day in sorted(by_day)]
+            if start is None or row.nav_date >= start
+        }
+        points = [PricePoint(day, by_day[day]) for day in sorted(by_day) if by_day[day] > 0]
         return FetchResult(points=points, currency="INR")

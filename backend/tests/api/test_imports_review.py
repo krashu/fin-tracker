@@ -789,6 +789,58 @@ def test_commit_keeps_the_cashback_prefill_and_does_not_teach_it(
         assert s.scalar(select(func.count()).select_from(MerchantTagMap)) == 0
 
 
+def test_commit_keeps_the_fee_prefill_and_does_not_teach_it(
+    client: TestClient,
+    session: Session,
+    axis_account: Account,
+    seeded_categories: list[Category],
+    stub_parser: type[_StubAxisParser],
+    session_factory: sessionmaker[Session],
+) -> None:
+    """A debit naming an AMC charge stages in spend "Bank & Card Fees" (ADR-0011 rule 14) and
+    commits there. Committed still in that keyword prefill, it is a server default and teaches
+    no rule (ADR-0004 rule 5), so the broker it names is never taught as a fee.
+
+    ``seeded_categories`` mirrors the old migration seed, which has no "Bank & Card Fees", so
+    it is added here rather than widening that shared fixture.
+    """
+    fees_cat = Category(
+        color="#2a78d6",
+        user_id=axis_account.user_id,
+        name="Bank & Card Fees",
+        kind="spend",
+        nature="fixed",
+        is_seeded=True,
+    )
+    session.add(fees_cat)
+    session.commit()
+    session.refresh(fees_cat)
+
+    _StubAxisParser.rows = [
+        RawTransaction(
+            date=date(2026, 3, 10),
+            amount_paise=-35400,
+            merchant_raw="ZERODHA BROKING AMC CHGS",
+            txn_type="purchase",
+        ),
+    ]
+    batch_id = _import_and_get_batch_id(client, axis_account.id)
+
+    (candidate,) = client.get(f"/api/v1/imports/{batch_id}/candidates").json()
+    assert candidate["category_id"] == fees_cat.id
+
+    commit = client.post(
+        f"/api/v1/imports/{batch_id}/commit", json={"transaction_ids": [candidate["id"]]}
+    )
+    assert commit.status_code == 204, commit.text
+
+    with session_factory() as s:
+        row = s.get(Transaction, candidate["id"])
+        assert row is not None
+        assert row.category_id == fees_cat.id
+        assert s.scalar(select(func.count()).select_from(MerchantTagMap)) == 0
+
+
 def test_commit_allows_income_with_null_category(
     client: TestClient,
     axis_account: Account,

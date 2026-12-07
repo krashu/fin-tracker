@@ -56,7 +56,7 @@ def test_static_headers_on_200(client: TestClient) -> None:
 def test_static_headers_on_csrf_403(client: TestClient) -> None:
     """A state-changing request with a foreign Origin is rejected 403 by the inner
     CSRF middleware — the outer security-headers middleware must still stamp it."""
-    resp = client.post("/api/v1/benchmarks/refresh", headers={"Origin": "http://evil.example"})
+    resp = client.post("/api/v1/prices/refresh", headers={"Origin": "http://evil.example"})
     assert resp.status_code == 403
     _assert_static_headers(resp.headers)
 

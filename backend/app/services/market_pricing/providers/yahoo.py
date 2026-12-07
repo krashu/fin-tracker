@@ -1,6 +1,8 @@
 """Yahoo Finance v8 chart endpoint: daily closes plus split events.
 
-    GET {base}/v8/finance/chart/{ticker}?period1=..&period2=..&interval=1d&events=div,splits
+    GET {base_url}/{ticker}?period1=..&period2=..&interval=1d&events=div,splits
+
+Payloads parse in ``app.parsers.yahoo_chart``, which also drops a session that has not closed.
 
 Split handling
 --------------
@@ -26,6 +28,9 @@ from urllib.parse import quote
 
 import httpx
 
+from app.core import clock
+from app.parsers import YahooChartNotFound, YahooChartParseError, parse_yahoo_chart
+
 from ..money import to_micros
 from .base import (
     FetchResult,
@@ -34,7 +39,6 @@ from .base import (
     SplitEvent,
     TransientUpstreamError,
     http_get,
-    json_body,
 )
 
 _BLOCKED = frozenset({401, 403, 429})
@@ -44,103 +48,59 @@ def _epoch(day: date) -> int:
     return int(datetime.combine(day, time.min, tzinfo=UTC).timestamp())
 
 
-def _fraction(value: object) -> Fraction:
-    if isinstance(value, int):
-        return Fraction(value)
-    if isinstance(value, float):
-        return Fraction(repr(value))
-    return Fraction(str(value))
-
-
 class YahooChartProvider:
     name = "yahoo"
 
     def __init__(
         self,
         client: httpx.Client,
-        base_url: str = "https://query1.finance.yahoo.com",
+        base_url: str = "https://query1.finance.yahoo.com/v8/finance/chart",
         *,
         close_is_split_adjusted: bool = True,
-        today: Callable[[], date] = date.today,
+        now: Callable[[], datetime] = clock.utcnow,
     ) -> None:
         self._client = client
         self._base_url = base_url.rstrip("/")
         self._adjusted = close_is_split_adjusted
-        self._today = today
+        self._now = now
 
     def fetch_history(self, symbol: str, start: date | None = None) -> FetchResult:
+        now = self._now()
         params = {
             # period2 is always "now", so every split after any returned bar is
             # inside the requested window and present in `events`.
             "period1": _epoch(start) if start is not None else 0,
-            "period2": _epoch(self._today() + timedelta(days=2)),
+            "period2": _epoch(now.date() + timedelta(days=2)),
             "interval": "1d",
             "events": "div,splits",
         }
-        url = f"{self._base_url}/v8/finance/chart/{quote(symbol, safe='')}"
+        url = f"{self._base_url}/{quote(symbol, safe='')}"
         try:
             response = http_get(self._client, url, params=params, blocked_statuses=_BLOCKED)
-        except InstrumentNotFound:
+            chart = parse_yahoo_chart(response.content, now=now)
+        except (InstrumentNotFound, YahooChartNotFound):
             raise InstrumentNotFound(
                 f"Yahoo has no data for {symbol} (delisted or renamed?)"
             ) from None
-        chart = json_body(response).get("chart") or {}
+        except YahooChartParseError as exc:
+            raise TransientUpstreamError(
+                f"Yahoo body unusable: {exc}", category="upstream"
+            ) from exc
 
-        error = chart.get("error")
-        if error:
-            text = f"{error.get('code')}: {error.get('description')}"
-            if "not found" in text.lower() or "no data" in text.lower():
-                raise InstrumentNotFound(f"Yahoo: {text}")
-            raise TransientUpstreamError(f"Yahoo: {text}")
-        results = chart.get("result") or []
-        if not results:
-            raise TransientUpstreamError(f"Yahoo returned no result for {symbol}")
-        result = results[0]
-
-        meta = result.get("meta") or {}
-        offset = timedelta(seconds=int(meta.get("gmtoffset") or 0))
-
-        def local_day(epoch_s: int) -> date:
-            # Bars are stamped at the exchange's open; shift to exchange-local date.
-            return (datetime.fromtimestamp(int(epoch_s), UTC) + offset).date()
-
-        splits: list[SplitEvent] = []
-        for event in ((result.get("events") or {}).get("splits") or {}).values():
-            try:
-                num, den = _fraction(event["numerator"]), _fraction(event["denominator"])
-                if num <= 0 or den <= 0:
-                    continue
-                splits.append(SplitEvent(local_day(event["date"]), num, den))
-            except (KeyError, TypeError, ValueError):
+        splits = [SplitEvent(s.day, s.numerator, s.denominator) for s in chart.splits]
+        points: list[PricePoint] = []
+        for bar in chart.bars:
+            if start is not None and bar.day < start:
                 continue
-        splits.sort(key=lambda s: s.day)
-
-        timestamps = result.get("timestamp") or []
-        quotes = (result.get("indicators") or {}).get("quote") or [{}]
-        closes = quotes[0].get("close") or []
-
-        by_day: dict[date, int] = {}
-        for stamp, close in zip(timestamps, closes, strict=False):
-            if close is None:
-                continue  # halted / holiday placeholder bar
-            day = local_day(stamp)
-            if start is not None and day < start:
-                continue
-            price = Fraction(repr(float(close)))
+            price = Fraction(bar.close)
             if self._adjusted:
                 for split in splits:
-                    if split.day > day:
+                    if split.day > bar.day:
                         price *= split.ratio
             value = to_micros(price)
             if value > 0:
-                by_day[day] = value
+                points.append(PricePoint(bar.day, value))
 
-        if not by_day and start is None:
+        if not points and start is None:
             raise InstrumentNotFound(f"Yahoo returned an empty series for {symbol}")
-        points = [PricePoint(day, by_day[day]) for day in sorted(by_day)]
-        currency = meta.get("currency")
-        return FetchResult(
-            points=points,
-            splits=splits,
-            currency=currency.upper() if isinstance(currency, str) and len(currency) == 3 else None,
-        )
+        return FetchResult(points=points, splits=splits, currency=chart.currency)

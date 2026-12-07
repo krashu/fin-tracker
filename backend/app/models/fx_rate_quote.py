@@ -38,8 +38,7 @@ class FxRateQuote(Base, TimestampMixin):
     __table_args__ = (
         # One rate per (pair, date). Named explicitly (not an auto-named UniqueConstraint,
         # whose convention would drop to/date from the name) and shaped as the carry-forward
-        # read index (WHERE from=? AND to=? AND date<=? ORDER BY date DESC) — mirrors
-        # benchmark_nav's uq_benchmark_nav_benchmark_id_nav_date.
+        # read index (WHERE from=? AND to=? AND date<=? ORDER BY date DESC).
         Index(
             "uq_fx_rates_from_currency_to_currency_date",
             "from_currency",
@@ -50,7 +49,7 @@ class FxRateQuote(Base, TimestampMixin):
         # rate is a scaled int (×1e6); a positive FX rate scales to a positive int, so this
         # CHECK on the stored bigint guards against a poisoned 0 / negative seed corrupting
         # every conversion. test_migration_parity compares its NAME and clause text against the
-        # migration's, so renaming it here without renaming it in 0015 fails the gate.
+        # migration's, so renaming it here without renaming it there fails the gate.
         CheckConstraint("rate > 0", name="rate_positive"),
     )
 

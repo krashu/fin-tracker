@@ -5,6 +5,7 @@
 **Scope**: PRD §F3, §F3a, §F8 (top merchants), §Success metrics · `app/models/merchant_alias.py`,
 `app/services/merchant_alias.py` (`tokenize`, `build_resolver`, `AliasResolver`, `load_alias_resolver`),
 `app/api/v1/rules.py` (`/rules/aliases`, `_alias_conflict`), `app/services/tag_service.py`,
+`app/services/import_service.py` (`is_fee_charge`),
 `app/services/merchant_labels.py`, `app/services/provisioning.py` (seed dictionary),
 `app/api/v1/dashboards.py` (`tagging_stats`, `top_merchants`)
 **Supersedes / Related**: supersedes ADR-0008 · ADR-0006 (`normalize_merchant` is frozen) · ADR-0004
@@ -74,8 +75,9 @@ merchant_raw -> normalize_merchant() -> merchant_normalized   [frozen; feeds the
    `tests/services/test_tag_service.py::test_aggregate_tag_rows_sums_across_aliased_merchants`
 10. **Each user is seeded** at registration (and existing users by migration) with the dictionary's
     alias rows, identity rows included, and `merchant_tag_map` rows at `hit_count = 0`. Seeding skips
-    any existing row, never merges or bumps one, and skips a category that is not a live spend
-    category. — *Enforced by*: service + migration · *Locked by*:
+    any existing row, never merges or bumps one, skips a category that is not a live spend
+    category, and skips an alias row rule 5 would refuse. — *Enforced by*: service + migration ·
+    *Locked by*:
     `tests/services/test_provisioning.py::test_provision_seed_merchant_dictionary_creates_aliases_and_map_rows`,
     `::test_seed_skips_existing_pinned_row`,
     `tests/test_migration_parity.py::test_merchant_dictionary_matches_migration_seed`
@@ -106,6 +108,16 @@ merchant_raw -> normalize_merchant() -> merchant_normalized   [frozen; feeds the
 13. **`coverage_rate` = pre-tagged ÷ imported** over board rows with `source = "import"` and an
     auto-taggable type, `None` at zero; it measures the PRD's ≥80% pre-tag bar. — *Enforced by*:
     service · *Locked by*: `tests/api/test_dashboards.py::test_tagging_stats_coverage_excludes_manual_rows`
+14. **A demat AMC or DP charge is pre-filled into spend "Bank & Card Fees" whatever merchant rule
+    its narration also hits.** At import, a spend row whose merchant tokens contain `amc charges`,
+    `amc chgs`, `dp charges` or `dp chgs` stages there with `auto_category_id` NULL: a keyword
+    default like cashback's (ADR-0013 rule 2), which commit does not teach (ADR-0004 rule 5). It
+    does not apply when that category is archived or renamed, or to a flagged card-bill debit
+    (ADR-0004 rule 8). `amc` alone is a fund house on a SIP debit, not a fee. No seed alias carries
+    a fee, because under rule 4 any longer broker pattern (`angel broking`) would out-rank it. —
+    *Enforced by*: service · *Locked by*:
+    `tests/services/test_import_service.py::test_fee_charge_lands_in_fees_whatever_seed_its_narration_hits`,
+    `tests/api/test_imports_review.py::test_commit_keeps_the_fee_prefill_and_does_not_teach_it`
 
 ## Out of bounds
 
@@ -142,6 +154,9 @@ there, so naming the gateway and refusing to learn is all that is honest.
   problem.
 - **"Never matched by any pattern" no-chaining** — 422s every alias targeting a seeded brand, since
   each seeded canonical is also a pattern.
+- **Fee seeds that out-rank broker seeds** (`amc charges -> Bank & Card Fees`) — rule 4 ranks by
+  length, so `angel broking` beats `amc chgs` and the fee leaves spending; every new broker seed
+  would have to be checked against every fee spelling.
 
 ## Consequences
 
@@ -172,3 +187,6 @@ there, so naming the gateway and refusing to learn is all that is honest.
   to "Unknown via <PSP>".
 - 2026-11-16 — Tokens include combining marks; aliases ignore UPI handles; gateway-handle fallback defined (judges only the VPA's local part, applied after aliases, PSP naming order, reopen trigger); unknown-via canonicals never learn and the prefix is reserved.
 - 2026-11-16 — `normalize_merchant` emits NFC (ADR-0006 rule 3): rule 1 reworded (ADR-0006 owns the formula; this layer still never changes it), rules 2 and 3 name the inherited NFC; NFKC_Casefold reopen trigger.
+- 2026-12-06 — Rule 14: a demat AMC or DP charge goes to "Bank & Card Fees" by keyword, since a fee
+  seed loses to any longer broker pattern under rule 4. Rule 10: seeding skips an alias row rule 5
+  would refuse.

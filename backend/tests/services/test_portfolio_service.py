@@ -12,10 +12,11 @@ Mirrors the ``test_holdings_service`` fixture rig (``_instrument`` / ``_txn``).
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from structlog.testing import capture_logs
@@ -35,6 +36,8 @@ from app.services.portfolio_service import (
 # exactly 365 days solves to XIRR 0.5 (see test_golden_xirr).
 _BUY_ON = date(2025, 6, 19)
 _AS_OF = date(2026, 6, 19)
+# A hand-set ``current_nav`` is a manual valuation from its own date (ADR-0022 rule 4).
+_NAV_ON = datetime(2025, 1, 1)
 
 
 def _instrument(
@@ -53,6 +56,7 @@ def _instrument(
         currency="INR",
         exchange="MFCentral",
         current_nav=current_nav,
+        nav_updated_at=_NAV_ON if current_nav is not None else None,
     )
     session.add(inst)
     session.flush()
@@ -113,7 +117,7 @@ def test_empty_portfolio_is_zero(session: Session, user: User) -> None:
     assert summary.invested_paise == 0
     assert summary.unrealized_pnl_paise == 0
     assert summary.holdings_count == 0
-    assert summary.null_nav_count == 0
+    assert summary.trade_priced_count == 0
     assert summary.xirr is None
     assert summary.allocations == []
     assert summary.holding_xirr == []
@@ -205,7 +209,7 @@ def test_golden_xirr_one_year_50pct_gain(session: Session, user: User) -> None:
     assert summary.invested_paise == 100_000
     assert summary.unrealized_pnl_paise == 50_000
     assert summary.holdings_count == 1
-    assert summary.null_nav_count == 0
+    assert summary.trade_priced_count == 0
     assert summary.allocations == [
         AssetClassAllocation(asset_class="indian_mf", value_paise=150_000)
     ]
@@ -219,32 +223,35 @@ def test_golden_xirr_one_year_50pct_gain(session: Session, user: User) -> None:
     assert abs(summary.holding_xirr[0].xirr - 0.5) < 0.001
 
 
-def test_all_null_nav_is_zero_value_and_unsolvable(session: Session, user: User) -> None:
+def test_all_trade_priced_is_valued_at_cost_and_flat(session: Session, user: User) -> None:
+    # ADR-0022 rule 4: no NAV, so the trade price values it: at cost, inside the totals, XIRR 0.
     inst = _instrument(session, user.id, current_nav=None)
     _txn(session, user.id, inst.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
 
     summary = compute_portfolio_summary(session, user_id=user.id, as_of=_AS_OF)
-    assert summary.current_value_paise == 0
-    assert summary.holdings_count == 0
-    assert summary.null_nav_count == 1
-    assert summary.xirr is None
-    assert summary.allocations == []
-    assert summary.holding_xirr == []  # null-NAV holding is not sourced
+    assert summary.current_value_paise == 100_000
+    assert summary.holdings_count == 1
+    assert summary.trade_priced_count == 1
+    assert summary.xirr == pytest.approx(0.0, abs=1e-6)
+    assert summary.allocations == [
+        AssetClassAllocation(asset_class="indian_mf", value_paise=100_000)
+    ]
+    assert [hx.instrument_id for hx in summary.holding_xirr] == [inst.id]
 
 
-def test_mixed_nav_partition_and_holding_xirr_cardinality(session: Session, user: User) -> None:
+def test_mixed_nav_and_trade_priced_holding_xirr_cardinality(session: Session, user: User) -> None:
     priced = _instrument(session, user.id, symbol="AAA", current_nav=Decimal("150"))
     _txn(session, user.id, priced.id, txn_type="buy", units=Decimal("10"), amount_paise=100_000)
     unpriced = _instrument(session, user.id, symbol="BBB", current_nav=None)
     _txn(session, user.id, unpriced.id, txn_type="buy", units=Decimal("5"), amount_paise=60_000)
 
     summary = compute_portfolio_summary(session, user_id=user.id, as_of=_AS_OF)
-    assert summary.current_value_paise == 150_000  # only the priced holding
-    assert summary.invested_paise == 100_000  # null-NAV's 60_000 excluded
-    assert summary.holdings_count == 1
-    assert summary.null_nav_count == 1
-    # holding_xirr carries exactly the NAV-bearing holding — the null-NAV one is absent.
-    assert [hx.instrument_id for hx in summary.holding_xirr] == [priced.id]
+    assert summary.current_value_paise == 150_000 + 60_000  # the other at its trade price
+    assert summary.invested_paise == 100_000 + 60_000
+    assert summary.holdings_count == 2
+    assert summary.trade_priced_count == 1
+    # holding_xirr carries both: the trade-priced one is sourced too (symbol order).
+    assert [hx.instrument_id for hx in summary.holding_xirr] == [priced.id, unpriced.id]
 
 
 def test_dividend_is_a_positive_cashflow(session: Session, user: User) -> None:
@@ -418,6 +425,7 @@ def test_usd_portfolio_rolls_up_to_inr_and_xirr_solvable(session: Session, user:
         currency="USD",
         exchange="NASDAQ",
         current_nav=Decimal("150"),
+        nav_updated_at=_NAV_ON,
     )
     session.add(inst)
     session.flush()
@@ -450,9 +458,9 @@ def test_usd_portfolio_rolls_up_to_inr_and_xirr_solvable(session: Session, user:
     assert abs(summary.xirr - 0.5) < 0.001
 
 
-def test_usd_no_fx_rate_excluded_and_flagged(session: Session, user: User) -> None:
-    # No fx_rates seeded ⇒ rate_on returns None ⇒ the USD holding can't be priced in INR:
-    # excluded from the totals/XIRR and flagged via fx_unavailable_count (not silently dropped).
+def test_usd_without_fx_rates_values_at_the_stamped_rate(session: Session, user: User) -> None:
+    # No fx_rates seeded: the book carries the trade's stamped rate (80), never 1:1, so the
+    # USD holding is in the totals and XIRR (ADR-0022 rule 5).
     inst = Instrument(
         user_id=user.id,
         symbol="AAPL",
@@ -461,6 +469,7 @@ def test_usd_no_fx_rate_excluded_and_flagged(session: Session, user: User) -> No
         currency="USD",
         exchange="NASDAQ",
         current_nav=Decimal("150"),
+        nav_updated_at=_NAV_ON,
     )
     session.add(inst)
     session.flush()
@@ -482,11 +491,29 @@ def test_usd_no_fx_rate_excluded_and_flagged(session: Session, user: User) -> No
     session.flush()
 
     summary = compute_portfolio_summary(session, user_id=user.id, as_of=_AS_OF)
+    assert summary.current_value_paise == 150_000 * 80
+    assert summary.holdings_count == 1
+    assert summary.fx_unavailable_count == 0
+    assert summary.trade_priced_count == 0
+    assert summary.xirr is not None
+    assert abs(summary.xirr - 0.5) < 0.001
+
+
+def test_holding_the_book_cannot_value_is_excluded_and_flagged(
+    session: Session, user: User
+) -> None:
+    # Free units and no price anywhere: excluded from the totals and XIRR and flagged via
+    # fx_unavailable_count (not silently dropped, and not valued at 1).
+    inst = _instrument(session, user.id, current_nav=None)
+    _txn(session, user.id, inst.id, txn_type="bonus", units=Decimal("10"))
+
+    summary = compute_portfolio_summary(session, user_id=user.id, as_of=_AS_OF)
     assert summary.current_value_paise == 0
     assert summary.holdings_count == 0
     assert summary.fx_unavailable_count == 1
-    assert summary.null_nav_count == 0
-    assert summary.xirr is None  # no priced holding sourced
+    assert summary.trade_priced_count == 0
+    assert summary.xirr is None  # nothing sourced
+    assert summary.holding_xirr == []
 
 
 def test_short_duration_holding_suppresses_xirr_returns_hpr() -> None:

@@ -56,11 +56,11 @@ def test_migrated_demo_user_can_authenticate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The migrated demo row's frozen hash must still match DEMO_PASSWORD — the ONLY
-    path that exercises migration 0017's inlined ``_DEMO_PASSWORD_HASH``.
+    path that exercises the baseline's inlined ``_DEMO_PASSWORD_HASH``.
 
     Every other auth test re-hashes DEMO_PASSWORD in a fixture or via register_user,
-    so a stale inlined hash, a changed DEMO_PASSWORD, a UUID/email-stamp regression in
-    the 0017 UPDATE, or a broken both-or-neither invariant would leave the whole suite
+    so a stale inlined hash, a changed DEMO_PASSWORD, a UUID/email regression in
+    the baseline's seed row, or a broken both-or-neither invariant would leave the whole suite
     green while "Try the demo" 401s on an operator's box that opted in. Reading the row
     through the ORM (as login does) and verifying the password end-to-end closes that gap.
 
@@ -79,11 +79,11 @@ def test_migrated_demo_user_can_authenticate(
     try:
         with Session(engine) as s:
             user = s.get(User, settings.v1_user_id)
-            assert user is not None, "migration 0017 did not stamp the demo row"
+            assert user is not None, "the baseline did not seed the demo row"
             assert user.email == DEMO_EMAIL
             assert user.password_hash is not None  # both-or-neither invariant
             assert verify_password(DEMO_PASSWORD, user.password_hash), (
-                "migration 0017 _DEMO_PASSWORD_HASH no longer matches DEMO_PASSWORD"
+                "the baseline's _DEMO_PASSWORD_HASH no longer matches DEMO_PASSWORD"
             )
     finally:
         engine.dispose()

@@ -60,8 +60,8 @@ class MerchantLabelMap(Base, TimestampMixin):
     # NOT NULL: a nullable member would slacken the composite FK to MATCH-SIMPLE
     # (unchecked on NULL) and the same-user isolation would collapse.
     user_id: Mapped[uuid.UUID] = mapped_column()
-    # 512 to match transactions.merchant_normalized / merchant_tag_map (see
-    # migration 0020). Every write boundary refuses a merchant that normalizes past
+    # 512 to match transactions.merchant_normalized / merchant_tag_map.
+    # Every write boundary refuses a merchant that normalizes past
     # this width, never truncating (ADR-0006 rule 3b; services.merchant.MERCHANT_MAX_CHARS);
     # SQLite ignores the cap.
     merchant_normalized: Mapped[str] = mapped_column(String(512))

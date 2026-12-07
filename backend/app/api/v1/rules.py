@@ -710,7 +710,7 @@ def patch_alias(
     row.canonical = canonical
     # A user edit makes the row user data, whatever it started as. Leaving
     # is_seeded set would keep the "dictionary" badge on it AND put it in reach
-    # of migration 0032's `DELETE FROM merchant_alias WHERE is_seeded = TRUE`.
+    # of any migration that rewrites or deletes seed rows by `is_seeded`.
     row.is_seeded = False
     session.commit()
     session.refresh(row)

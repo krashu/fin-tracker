@@ -49,6 +49,7 @@ import {
   instrumentLabel,
   type EntryMode,
 } from "@/lib/investments";
+import { PRICE_STATUS_KEY } from "@/lib/queries/prices";
 import { AddInstrumentDialog } from "./add-instrument";
 
 export function InvestmentAddControls() {
@@ -163,6 +164,9 @@ function EntryDialog({ onClose }: { onClose: () => void }) {
       queryClient.invalidateQueries({ queryKey: ["portfolio"] });
       // A sell or same-day buy can change the F11 statement.
       queryClient.invalidateQueries({ queryKey: ["tax"] });
+      // The backend nudges a price run after a save (a new fund's first full history);
+      // re-read the status so that run is seen and the values reload when it ends.
+      queryClient.invalidateQueries({ queryKey: PRICE_STATUS_KEY });
       // Stay open for rapid multi-entry: reset the per-row fields, keep
       // instrument / type / date for the next one.
       setJustAdded(selectedInstrument?.symbol ?? "");

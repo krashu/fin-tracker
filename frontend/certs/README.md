@@ -6,10 +6,11 @@ Python's `certifi` bundle knows about. Two things in this repo break as a result
 
 1. **`next build`** fetches the fonts declared with `next/font/google` from Google at
    build time and fails with repeated `Error while requesting resource`.
-2. **The F7 price refresh** (`POST /instruments/refresh-navs`, the sync button on
-   `/holdings` and `/portfolio`) fails every feed with
+2. **The price sync** (the Refresh prices button on `/holdings` and `/portfolio`,
+   `POST /api/v1/prices/refresh`, and the daily run) fails every feed with
    `[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate` — AMFI
-   NAVAll and the Yahoo quotes alike. Same for `/fx` and `/benchmarks/refresh`.
+   NAVAll and the Yahoo quotes alike. `GET /api/v1/prices/status` shows it as the
+   `tls` error category. Same for `/fx` and `/prices/refresh`.
 
 Despite the `frontend/` path, this dir is the single on-disk home for that root CA;
 both consumers read from here.

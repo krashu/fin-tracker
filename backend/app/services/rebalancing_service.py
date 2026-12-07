@@ -11,6 +11,7 @@ Provides:
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import date as date_t
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -40,7 +41,6 @@ from app.schemas.rebalancing import (
     RecommendedOrder,
 )
 from app.services.fx_math import to_inr_paise
-from app.services.fx_service import rate_on
 from app.services.holdings_service import (
     Holding,
     OpenLot,
@@ -301,28 +301,76 @@ def batch_set_targets(
 # --------------------------------------------------------------------------- #
 
 
-def _match_holding_to_target(holding: Holding, target: AllocationTarget) -> bool:
-    """Match a holding to an allocation target bucket."""
-    key = target.target_key.lower().strip()
-    target_type = target.target_type
+_FULL_BPS = 10_000
+_EQUITY_CLASSES = ("indian_equity", "indian_mf", "us_equity", "us_etf")
+_DEBT_CLASSES = ("bond", "fd", "nps")
+# PRD section 50AA: debt lots bought on/after this date are slab-taxed whatever their age.
+# Debt mutual funds are `indian_mf` here, so they cannot be told apart from equity funds.
+_SLAB_TAXED_DEBT_CLASSES = frozenset({"bond", "fd"})
+_SLAB_TAXED_DEBT_FROM = date_t(2023, 4, 1)
 
-    if target_type == "asset_class":
+
+def _tag_matches(key: str, holding: Holding) -> bool:
+    """Whole-word match on the symbol or name, so tag 'gold' skips 'Goldman Sachs'.
+
+    A letter-digit edge is a word break, since index-fund names glue the size on
+    ('Nifty50'): tag 'nifty' finds it, while 'nifty50' still skips 'Nifty500'.
+    """
+
+    def same_kind(ch: str) -> str:
+        return "[0-9]" if ch.isdigit() else "[a-z]"
+
+    pattern = re.compile(rf"(?<!{same_kind(key[0])}){re.escape(key)}(?!{same_kind(key[-1])})")
+    return any(pattern.search(text) for text in (holding.symbol.lower(), holding.name.lower()))
+
+
+def _match_rank(holding: Holding, target: AllocationTarget) -> int | None:
+    """How specifically ``target`` claims ``holding`` (lower is more specific), or None.
+
+    instrument < tag < exact asset class < a narrower asset-class group ("us_equity" also
+    takes US ETFs) < a broad group ("equity", "debt").
+    """
+    key = target.target_key.lower().strip()
+
+    if target.target_type == "instrument":
+        return 0 if key in (holding.symbol.lower(), str(holding.instrument_id)) else None
+
+    if target.target_type == "tag":
+        return 1 if _tag_matches(key, holding) else None
+
+    if target.target_type == "asset_class":
         h_class = holding.asset_class.lower()
         if h_class == key:
-            return True
-        if key == "equity" and h_class in ("indian_equity", "indian_mf", "us_equity", "us_etf"):
-            return True
-        if key == "debt" and h_class in ("bond", "fd", "nps"):
-            return True
-        return bool(key == "us_equity" and h_class in ("us_equity", "us_etf"))
+            return 2
+        if key == "us_equity" and h_class in ("us_equity", "us_etf"):
+            return 3
+        if (key == "equity" and h_class in _EQUITY_CLASSES) or (
+            key == "debt" and h_class in _DEBT_CLASSES
+        ):
+            return 4
 
-    if target_type == "instrument":
-        return key in (holding.symbol.lower(), str(holding.instrument_id))
+    return None
 
-    if target_type == "tag":
-        return key in holding.symbol.lower() or key in holding.name.lower()
 
-    return False
+def assign_holdings_to_targets(
+    holdings: list[Holding], targets: list[AllocationTarget]
+) -> dict[int, list[Holding]]:
+    """Give each holding to the single most specific target that claims it (first on a tie).
+
+    A holding that two targets overlap on (a mutual fund under both "equity" and "indian_mf")
+    used to be summed into both buckets, so allocated value could exceed the portfolio and the
+    holding could be recommended for sale twice.
+    """
+    assigned: dict[int, list[Holding]] = {t.id: [] for t in targets}
+    for holding in holdings:
+        best: tuple[int, AllocationTarget] | None = None
+        for target in targets:
+            rank = _match_rank(holding, target)
+            if rank is not None and (best is None or rank < best[0]):
+                best = (rank, target)
+        if best is not None:
+            assigned[best[1].id].append(holding)
+    return assigned
 
 
 def evaluate_rebalancing(
@@ -336,14 +384,11 @@ def evaluate_rebalancing(
     """Evaluate current portfolio drift and Swedroe 5/25 tolerance status."""
     as_of = as_of or clock.today()
     targets = list_targets(session, user_id=user_id, scope_type=scope_type, account_id=account_id)
-    usd_inr = rate_on(session, on=as_of)
-
     holdings = compute_holdings(
         session,
         user_id=user_id,
         account_id=account_id if scope_type == "account" else None,
         as_of=as_of,
-        usd_inr_rate=usd_inr,
     )
 
     total_portfolio_value_paise = sum(
@@ -354,8 +399,9 @@ def evaluate_rebalancing(
     bucket_reads: list[BucketDriftRead] = []
     matched_holding_ids: set[int] = set()
 
+    assigned = assign_holdings_to_targets(holdings, targets)
     for target in targets:
-        matching = [h for h in holdings if _match_holding_to_target(h, target)]
+        matching = assigned[target.id]
         for h in matching:
             matched_holding_ids.add(h.instrument_id)
 
@@ -438,17 +484,26 @@ def solve_water_filling(
     inflow_paise: int,
     bucket_data: list[tuple[int, int, int]],  # (target_id, current_val_paise, target_bps)
     total_target_bps: int,
+    portfolio_value_paise: int | None = None,
 ) -> dict[int, int]:
     """Solves optimal fresh cash distribution to minimize post-inflow drift.
 
     Implements continuous water-filling across underweight buckets.
     Ensures zero asset sales and zero tax drag.
+
+    ``total_target_bps`` is the denominator of each target (10000: a target is a fraction of the
+    whole portfolio). ``portfolio_value_paise`` is that whole portfolio before the inflow; it
+    defaults to the buckets' own total, which is only right when they hold everything. Any
+    inflow beyond the deficits is split by the buckets' relative target weights.
     """
-    if inflow_paise <= 0 or not bucket_data or total_target_bps <= 0:
+    weight_total = sum(b[2] for b in bucket_data)
+    if inflow_paise <= 0 or not bucket_data or total_target_bps <= 0 or weight_total <= 0:
         return {b[0]: 0 for b in bucket_data}
 
     total_current = sum(b[1] for b in bucket_data)
-    new_total = total_current + inflow_paise
+    new_total = (total_current if portfolio_value_paise is None else portfolio_value_paise) + (
+        inflow_paise
+    )
 
     # Compute target values and deficits for each bucket
     deficits: dict[int, int] = {}
@@ -464,7 +519,7 @@ def solve_water_filling(
         alloc: dict[int, int] = {}
         allocated = 0
         for tid, _, tbps in bucket_data:
-            share = (inflow_paise * tbps) // total_target_bps
+            share = (inflow_paise * tbps) // weight_total
             alloc[tid] = share
             allocated += share
         rem = inflow_paise - allocated
@@ -480,7 +535,7 @@ def solve_water_filling(
         if leftover > 0:
             allocated = 0
             for tid, _, tbps in bucket_data:
-                share = (leftover * tbps) // total_target_bps
+                share = (leftover * tbps) // weight_total
                 alloc[tid] += share
                 allocated += share
             rem = leftover - allocated
@@ -559,8 +614,20 @@ def plan_rebalancing(
     inflow_paise: int = 0,
     as_of: date_t | None = None,
 ) -> RebalancePlanRead:
-    """Generate intelligent rebalancing plan with Mode A or Mode B optimization."""
+    """Generate intelligent rebalancing plan with Mode A or Mode B optimization.
+
+    Needs targets summing to exactly 100%: with less there is nowhere honest for the rest of
+    the money to go, so a full rebalance would sell a bucket and route the proceeds back into
+    it. evaluate still reports drift on a partial set. The UI only saves complete sets.
+    """
     as_of = as_of or clock.today()
+    targets = list_targets(session, user_id=user_id, scope_type=scope_type, account_id=account_id)
+    total_bps = sum(t.target_bps for t in targets)
+    if total_bps != _FULL_BPS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"targets must total 10000 bps (100.00%) to plan; they total {total_bps} bps",
+        )
     eval_res = evaluate_rebalancing(
         session,
         user_id=user_id,
@@ -569,20 +636,22 @@ def plan_rebalancing(
         as_of=as_of,
     )
 
-    targets = list_targets(session, user_id=user_id, scope_type=scope_type, account_id=account_id)
-    usd_inr = rate_on(session, on=as_of)
     holdings = compute_holdings(
         session,
         user_id=user_id,
         account_id=account_id if scope_type == "account" else None,
         as_of=as_of,
-        usd_inr_rate=usd_inr,
     )
 
+    # Each holding's book price: native for display, INR per unit for every amount and unit
+    # count below. A holding the book cannot value has neither and is never ordered by units.
+    held = {h.instrument_id: h for h in holdings}
+    price_inr_by_id = {h.instrument_id: h.price_inr for h in holdings if h.price_inr is not None}
     total_val = eval_res.total_portfolio_value_paise
-    total_target_bps = eval_res.total_target_bps
-    if total_target_bps == 0:
-        total_target_bps = 10000
+    # Same reading as evaluate: a target is bps of the whole portfolio (the set sums to 100%,
+    # checked above).
+    total_target_bps = _FULL_BPS
+    assigned = assign_holdings_to_targets(holdings, targets)
 
     lot_recommendations: list[LotSellRecommendation] = []
     recommended_orders: list[RecommendedOrder] = []
@@ -590,7 +659,10 @@ def plan_rebalancing(
 
     # Fetch open lots and instruments for sell planning
     open_lots_by_inst, inst_by_id = get_open_lots_by_instrument(
-        session, user_id=user_id, account_id=account_id if scope_type == "account" else None
+        session,
+        user_id=user_id,
+        account_id=account_id if scope_type == "account" else None,
+        as_of=as_of,
     )
 
     total_realized_proceeds_paise = 0
@@ -612,7 +684,7 @@ def plan_rebalancing(
 
             if excess_paise > 0 and bucket.is_out_of_tolerance:
                 # Need to trim overweight bucket
-                bucket_holdings = [h for h in holdings if _match_holding_to_target(h, target_obj)]
+                bucket_holdings = assigned[target_obj.id]
                 candidate_lots: list[
                     tuple[
                         OpenLot,
@@ -629,11 +701,10 @@ def plan_rebalancing(
 
                 for h in bucket_holdings:
                     inst = inst_by_id.get(h.instrument_id)
-                    if inst is None or inst.current_nav is None or inst.current_nav <= 0:
+                    if inst is None or h.price_inr is None or h.price_inr <= 0:
                         continue
                     lots = open_lots_by_inst.get(inst.id, [])
-                    fx_rate = Decimal(1) if inst.currency == "INR" else (usd_inr or Decimal(1))
-                    lot_nav_inr = inst.current_nav * fx_rate
+                    lot_nav_inr = h.price_inr
                     for lot in lots:
                         is_locked, lock_expiry = _check_elss_lock(inst, lot, as_of)
                         # Proceeds and cost in INR paise
@@ -649,14 +720,17 @@ def plan_rebalancing(
                             "us_equity",
                             "us_etf",
                         )
-                        is_debt = inst.asset_class in ("debt", "bank_fd")
+                        is_slab_debt = (
+                            inst.asset_class in _SLAB_TAXED_DEBT_CLASSES
+                            and lot.acquired_on >= _SLAB_TAXED_DEBT_FROM
+                        )
                         ltcg_days = 730 if is_foreign else 365
 
                         if gain < 0:
                             g_type: Literal["loss", "ltcg", "stcg"] = "loss"
                             drag_rank = 1
-                        elif is_debt:
-                            # Section 50AA: specified debt mutual funds taxed as STCG
+                        elif is_slab_debt:
+                            # Section 50AA: debt lots bought on/after the cut-off are slab-taxed
                             g_type = "stcg"
                             drag_rank = 3
                         elif days >= ltcg_days:
@@ -708,8 +782,7 @@ def plan_rebalancing(
 
                     # How much to sell from this lot in INR terms
                     lot_proceeds = proceeds
-                    fx_rate = Decimal(1) if inst.currency == "INR" else (usd_inr or Decimal(1))
-                    lot_nav_inr = (inst.current_nav or Decimal(1)) * fx_rate
+                    lot_nav_inr = price_inr_by_id[inst.id]
                     if lot_proceeds <= remaining_trim:
                         units_to_sell = lot.units
                         sell_proceeds = lot_proceeds
@@ -772,7 +845,7 @@ def plan_rebalancing(
                             action="sell",
                             amount_paise=sell_proceeds,
                             units=units_to_sell,
-                            current_nav=inst.current_nav,
+                            current_nav=held[inst.id].current_nav,
                             reason=f"Trim overweight {target_obj.target_key} ({g_type.upper()})",
                         )
                     )
@@ -792,7 +865,12 @@ def plan_rebalancing(
         )
         for t, b in zip(targets, eval_res.buckets, strict=False)
     ]
-    inflow_allocations = solve_water_filling(available_inflow, bucket_data, total_target_bps)
+    inflow_allocations = solve_water_filling(
+        available_inflow,
+        bucket_data,
+        total_target_bps,
+        portfolio_value_paise=total_val - total_realized_proceeds_paise,
+    )
 
     for tid, cash_in in inflow_allocations.items():
         recommended_bucket_cashflow[tid] = recommended_bucket_cashflow.get(tid, 0) + cash_in
@@ -827,13 +905,18 @@ def plan_rebalancing(
 
         # Generate buy orders for positive cashflow
         if flow > 0:
-            matching_holdings = [h for h in holdings if _match_holding_to_target(h, target)]
+            matching_holdings = assigned[target.id]
             if matching_holdings:
                 # Allocate to the first / primary holding or most underweight in bucket
                 primary_h = matching_holdings[0]
-                nav = primary_h.current_nav or Decimal(1)
-                units = (Decimal(flow) / Decimal(100) / nav).quantize(
-                    Decimal("0.00000001"), rounding=ROUND_HALF_EVEN
+                # Units come from the INR price per unit: ``flow`` is INR paise, the native
+                # price is in the instrument's currency. No price, no units.
+                units = (
+                    (Decimal(flow) / Decimal(100) / primary_h.price_inr).quantize(
+                        Decimal("0.00000001"), rounding=ROUND_HALF_EVEN
+                    )
+                    if primary_h.price_inr
+                    else None
                 )
                 recommended_orders.append(
                     RecommendedOrder(
@@ -844,7 +927,7 @@ def plan_rebalancing(
                         action="buy",
                         amount_paise=flow,
                         units=units,
-                        current_nav=nav,
+                        current_nav=primary_h.current_nav if units is not None else None,
                         reason=f"Top up underweight {target.target_key}",
                     )
                 )

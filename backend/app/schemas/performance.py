@@ -8,9 +8,10 @@ decoration: ``is_fund_post_ter`` (the benchmark is a post-expense *fund*, not th
 index), ``partial`` (history doesn't cover the earliest cashflow), ``benchmark_cache_stale``
 (a cashflow fell past the cache, or terminal age >= STALENESS_WARN_DAYS), ``is_multi_asset``
 (a multi-asset portfolio vs a single-asset index), ``nav_staleness_days`` (the portfolio's
-valuation age) + ``null_nav_count``. The FX layer adds two more: ``fx_staleness_days`` (age of
-the USD→INR rate used, ``null`` for an all-INR portfolio) and ``fx_unavailable_count`` (USD
-holdings priced but with no cached rate — excluded from the number, flagged not hidden). When
+valuation age) + ``trade_priced_count`` (holdings valued at their last trade price, inside the
+number). The FX layer adds two more: ``fx_staleness_days`` (age of the USD→INR rate used,
+``null`` for an all-INR portfolio) and ``fx_unavailable_count`` (holdings PriceBook could not
+value, no price or a USD price with no FX rate — left out of the number, flagged not hidden). When
 ``benchmark_xirr`` is ``null``, ``benchmark_unavailable_reason`` says why so the UI shows "—"
 with a cause, never a fabricated number.
 
@@ -71,7 +72,7 @@ class PortfolioPerformance(BaseModel):
     benchmark_cache_stale: bool
     is_multi_asset: bool
     nav_staleness_days: int | None
-    null_nav_count: int
+    trade_priced_count: int
     fx_staleness_days: int | None
     fx_unavailable_count: int
     benchmark_unavailable_reason: BenchmarkUnavailableReason | None

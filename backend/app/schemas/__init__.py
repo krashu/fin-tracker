@@ -20,7 +20,7 @@ from app.schemas.auth import (
     UserRead,
 )
 from app.schemas.backup import BackupImportSummary
-from app.schemas.benchmark import BenchmarkRead, BenchmarkRefreshSummary
+from app.schemas.benchmark import BenchmarkRead
 from app.schemas.categories import (
     CategoryCreate,
     CategoryMergeRead,
@@ -85,7 +85,6 @@ from app.schemas.investments import (
     InvestmentTransactionLink,
     InvestmentTransactionRead,
     InvestmentTransactionUpdate,
-    NavRefreshSummary,
     PortfolioSummary,
     ReinvestmentCreate,
     ReinvestmentRead,
@@ -186,7 +185,6 @@ __all__ = [
     "BackupImportSummary",
     "BatchReconciliation",
     "BenchmarkRead",
-    "BenchmarkRefreshSummary",
     "BucketDriftRead",
     "CashflowByPeriodBucket",
     "CashflowByPeriodResponse",
@@ -243,7 +241,6 @@ __all__ = [
     "MerchantAliasUpdate",
     "MerchantRuleRead",
     "NET_WORTH_EXCLUDED_TYPES",
-    "NavRefreshSummary",
     "OverviewResponse",
     "PeerContactCreate",
     "PeerContactRead",

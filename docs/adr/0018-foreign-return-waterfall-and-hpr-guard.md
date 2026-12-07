@@ -3,7 +3,7 @@
 **Status**: Accepted
 **Date**: 2026-11-19 (decided)
 **Scope**: PRD §F7 (Investment tracking), §F8 (Portfolio dashboards views 5 & 6) · `app/services/holdings_service.py`,
-`app/services/portfolio_service.py`, `app/services/performance_service.py`, `app/services/nav_snapshot_service.py`,
+`app/services/portfolio_service.py`, `app/services/performance_service.py`, `app/services/market_pricing/`,
 `app/schemas/investments.py`, `app/schemas/performance.py`
 **Supersedes / Related**: ADR-0015 (FIFO lot matching), ADR-0016 (frozen historical FX rates), ADR-0001 (portability & naive-UTC stamps)
 
@@ -27,37 +27,38 @@ annualized XIRR is suppressed to prevent distorted projections, cleanly falling 
    and price gain is the exact residual:
    $$\text{price\_pnl\_inr\_paise} = \text{unrealized\_pnl\_inr\_paise} - \text{fx\_pnl\_inr\_paise}$$
    absorbing any $\pm 1$ paisa lot-rounding artifact. — *Enforced by*: service · *Locked by*:
-   `tests/services/test_holdings_service.py::test_usd_holding_return_waterfall_balances_exactly (planned)`,
-   `::test_mixed_rate_fifo_waterfall_preserves_lot_rates (planned)`
+   `tests/services/test_holdings_service.py::test_usd_holding_single_lot_waterfall_balances_exactly`,
+   `::test_usd_holding_multi_lot_different_fx_rates`, `::test_summarize_holdings_absorbs_rounding_imbalance`
 
 2. **INR holdings carry zero currency gain**: For domestic INR instruments, $R_{\text{hist}} \equiv 1$ and
    $R_{\text{current}} \equiv 1$, so $\text{fx\_pnl\_inr\_paise} \equiv 0$ and $\text{price\_pnl\_inr\_paise} \equiv \text{unrealized\_pnl\_inr\_paise}$.
    The UI completely suppresses currency breakdown elements for INR-only positions. — *Enforced by*: service ·
-   *Locked by*: `tests/services/test_holdings_service.py::test_inr_holding_waterfall_is_zero_fx (planned)`
+   *Locked by*: `tests/services/test_holdings_service.py::test_inr_holding_waterfall_zero_fx`
 
 3. **Holding periods under 365 days suppress annualized XIRR**: If cashflow duration
    $\Delta t = (as\_of - \min(d_1, \dots, d_n)).\text{days} < 365$, `xirr` is set to `None` and the return metric
    falls back to Holding Period Return (HPR / Absolute Return):
    $$HPR = \frac{V_{\text{terminal}} + \sum_{CF_i > 0} CF_i - \sum_{CF_i < 0} |CF_i|}{\sum_{CF_i < 0} |CF_i|}$$
    with `return_type = "hpr"`. Positions with $\Delta t \ge 365$ solve for annualized XIRR with `return_type = "xirr"`. —
-   *Enforced by*: service · *Locked by*: `tests/services/test_portfolio_service.py::test_xirr_suppressed_under_one_year (planned)`,
-   `::test_xirr_computed_at_or_above_one_year (planned)`
+   *Enforced by*: service · *Locked by*: `tests/services/test_portfolio_service.py::test_short_duration_holding_suppresses_xirr_returns_hpr`,
+   `::test_mature_holding_calculates_xirr`
 
 4. **Zero-cost basis holdings return no percentage rate**: If total invested outflows equal zero (e.g. 100% bonus
    shares or zero-cost corporate actions), percentage return cannot be computed; `rate`, `xirr`, and `hpr` return `None`.
    The UI renders `—` with an advisory note rather than dividing by zero. — *Enforced by*: service ·
-   *Locked by*: `tests/services/test_portfolio_service.py::test_zero_invested_returns_none_rate (planned)`
+   *Locked by*: `tests/services/test_portfolio_service.py::test_zero_invested_cashflows_guarded_against_zerodivision`
 
 5. **Benchmark alpha comparison requires at least 365 days**: If the user's portfolio cashflows span $< 365$ days,
    scalar alpha comparison is suppressed: `portfolio_xirr = None`, `benchmark_xirr = None`, `alpha = None`, and
    `benchmark_unavailable_reason = "duration_too_short"`. — *Enforced by*: service · *Locked by*:
-   `tests/services/test_performance_service.py::test_benchmark_short_duration_unavailable (planned)`
+   `tests/services/test_performance_service.py::test_short_duration_portfolio_suppresses_benchmark_alpha`
 
-6. **External feeds are protected by polite pacing, hours gating, and manual cooldown**:
-   Background and manual refreshes deduplicate unique symbols, gate requests by market trading hours, skip AMFI
-   and FX calls when today's data is already recorded or on weekends, pace equity requests with a 300–500ms delay, and
-   enforce a 5-minute cooldown on manual UI triggers. — *Enforced by*: service · *Locked by*:
-   `tests/services/test_nav_snapshot_service.py::test_refresh_cooldown_and_deduplication (planned)`
+6. **External feeds are protected by polite pacing, host stops, and a manual cooldown** (ADR-0022
+   rules 9 to 15): the price sync fetches each price key once, only after its source publishes a new
+   session, paces requests to each host, stops a host that answers 429 or 403 until the next daily
+   slot, and runs a manual refresh at most once in 10 minutes. — *Enforced by*: service · *Locked by*:
+   `tests/services/test_price_scheduler.py::test_manual_refresh_cooldown`,
+   `tests/services/test_price_sync.py::test_tracked_keys_same_isin_across_users_is_one_open_key`
 
 ---
 

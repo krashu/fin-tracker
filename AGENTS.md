@@ -38,7 +38,7 @@ Run from repo root. Fast loop drops coverage, real-PDF, and slow tests; migratio
 ## Universal Invariants
 
 - **Money & Signs:** Amounts are integer paise/cents (int64), never `float`. Field names end `_paise` (INR) or `_native_paise` (investments). Refund is a positive `spend`; income reversal is a negative `income` in the reversed row's category (ADR-0009). Purchase cashback is positive `spend` (ADR-0013). Zero amount is rejected on all write paths. Investment FX rate to INR is server-stamped at transaction date and never rewritten (ADR-0016).
-- **Tenant Isolation (ADR-0003):** Every owned table query must filter `user_id`. Single-row fetch is `WHERE id = :id AND user_id = :uid`; a miss returns **404** (never 403, which leaks existence). A foreign user's entity referenced in a request body returns **422**. Global tables without `user_id`: `benchmarks`, `benchmark_nav`, `fx_rates`.
+- **Tenant Isolation (ADR-0003):** Every owned table query must filter `user_id`. Single-row fetch is `WHERE id = :id AND user_id = :uid`; a miss returns **404** (never 403, which leaks existence). A foreign user's entity referenced in a request body returns **422**. Global tables without `user_id`: `benchmarks`, `fx_rates`, `market_instruments`, `market_price_history`, `market_corporate_actions`, `price_sync_runs`.
 - **Dates & Time (ADR-0001):** Stored instants are portable naive UTC. Business date is IST (`Asia/Kolkata`). Never store or filter by system-local time.
 
 ## Boundaries

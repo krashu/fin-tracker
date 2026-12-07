@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from app.parsers import MfApiParseError, parse_mfapi_navs
+from app.parsers import MfApiNoData, MfApiParseError, parse_mfapi_navs
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "mfapi"
 
@@ -84,8 +84,14 @@ def test_non_object_payload_raises() -> None:
 
 
 def test_empty_data_raises() -> None:
-    with pytest.raises(MfApiParseError, match="no NAV history"):
+    with pytest.raises(MfApiNoData, match="no NAV history"):
         parse_mfapi_navs(_mfapi())
+
+
+def test_all_rows_unusable_is_not_no_data() -> None:
+    with pytest.raises(MfApiParseError) as excinfo:
+        parse_mfapi_navs(_mfapi(("19-06-2026", "N.A.")))
+    assert not isinstance(excinfo.value, MfApiNoData)
 
 
 def test_all_rows_unusable_raises() -> None:

@@ -5,13 +5,14 @@ Exercises ``refresh_fx_rates`` against an in-memory session with frankfurter moc
 ``/latest`` caches one row; a range caches business days; idempotent re-run inserts nothing;
 only missing dates inserted; rate scaled exactly through ``FxRate``; a source failure
 counted-not-raised; ``rate_on`` exact / weekend carry-forward / before-earliest→None / gap;
-``latest_rate`` newest / empty→None.
+``latest_rate`` newest / empty→None. ``ensure_fx_rates`` + the stale-rate refusal in
+``resolve_fx_rate_to_inr`` (ADR-0022 rule 6) are driven through a recording fetcher.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import httpx
@@ -20,6 +21,9 @@ from sqlalchemy.orm import Session
 
 from app.models import FxRateQuote
 from app.services.fx_service import (
+    FxFetcher,
+    FxRefreshResult,
+    ensure_fx_rates,
     latest_rate,
     latest_rate_date,
     rate_on,
@@ -279,3 +283,190 @@ def test_refresh_fx_rates_follows_redirects(session: Session) -> None:
     assert result.rates_inserted == 1
     assert result.fetch_errors == 0
     assert _cached(session) == {date(2026, 6, 23): Decimal("83.5")}
+
+
+# --------------------------------------------------------------------------- #
+# ADR-0022 rule 6 — fetch the missing dates before stamping, refuse a stale rate
+# --------------------------------------------------------------------------- #
+_MON = date(2026, 6, 1)  # a Monday
+_FRI = date(2026, 6, 19)
+_SUN = date(2026, 6, 21)
+
+
+def _weekday_rates(first: date, last: date) -> dict[str, object]:
+    """One distinct rate per weekday in ``first..last``, as the frankfurter fake serves them."""
+    days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+    return {d.isoformat(): 80 + d.day for d in days if d.weekday() < 5}
+
+
+def _http_fetcher(handler, calls: list[tuple[date, date]]) -> FxFetcher:  # type: ignore[no-untyped-def]
+    """A fetcher that records its range, then fetches through a MockTransport."""
+
+    def fetcher(session: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        return _run(session, handler, start=start, end=end)
+
+    return fetcher
+
+
+def _fixed_fetcher(result: FxRefreshResult, calls: list[tuple[date, date]]) -> FxFetcher:
+    def fetcher(session: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        return result
+
+    return fetcher
+
+
+def _stamp(session: Session, on: date, fetcher: FxFetcher) -> Decimal | None:
+    ok = ensure_fx_rates(session, dates=[on], fetcher=fetcher)
+    return resolve_fx_rate_to_inr(session, currency="USD", on=on, fetch_failed=not ok)
+
+
+def test_stamp_fetches_missing_range(session: Session) -> None:
+    # Newest rate is 3 weeks old; a trade dated three weeks later fetches the one missing
+    # range, from the day after the newest rate through the trade date, and stamps its rate.
+    trade = _MON + timedelta(weeks=3)
+    _seed(session, {_MON: "81"})
+    calls: list[tuple[date, date]] = []
+    handler = _serving(_weekday_rates(_MON, trade))
+
+    rate = _stamp(session, trade, _http_fetcher(handler, calls))
+
+    assert calls == [(_MON + timedelta(days=1), trade)]
+    assert rate == Decimal(80 + trade.day)
+    assert latest_rate_date(session) == trade
+
+
+def test_failed_fetch_with_gap_over_4_days_refuses(session: Session) -> None:
+    _seed(session, {_MON: "81"})
+    calls: list[tuple[date, date]] = []
+    handler = _serving({}, down=True)
+
+    # 5 days on: a weekend plus a holiday is not 5 days, so this is refused.
+    assert _stamp(session, _MON + timedelta(days=5), _http_fetcher(handler, calls)) is None
+    assert len(calls) == 1
+    # Exactly 4 days is still a carried-forward rate.
+    assert _stamp(session, _MON + timedelta(days=4), _http_fetcher(handler, calls)) == Decimal("81")
+
+
+def test_stale_carried_rate_is_fetched_before_it_can_be_stamped(session: Session) -> None:
+    # A rate 21 days old is never stamped unchecked: the carried date is the newest cached
+    # rate, so the trade date is stale and is fetched. Only when that fetch succeeds and the
+    # source has nothing newer is the carried rate stamped (no failed fetch, no refusal).
+    _seed(session, {_MON: "81"})
+    calls: list[tuple[date, date]] = []
+    trade = _MON + timedelta(days=21)
+
+    rate = _stamp(session, trade, _fixed_fetcher(FxRefreshResult(), calls))
+
+    assert calls == [(_MON + timedelta(days=1), trade)]
+    assert rate == Decimal("81")
+
+
+def test_weekend_gap_stamps_friday_rate(session: Session) -> None:
+    _seed(session, {_FRI: "83.4"})
+
+    failed: list[tuple[date, date]] = []
+    down = _http_fetcher(_serving({}, down=True), failed)
+    assert _stamp(session, _SUN, down) == Decimal("83.4")
+    assert failed == [(_FRI + timedelta(days=1), _SUN)]
+
+    nothing_new: list[tuple[date, date]] = []
+    quiet = _fixed_fetcher(FxRefreshResult(), nothing_new)
+    assert _stamp(session, _SUN, quiet) == Decimal("83.4")
+    assert nothing_new == [(_FRI + timedelta(days=1), _SUN)]
+
+
+def test_no_fetch_when_rates_are_current(session: Session) -> None:
+    _seed(session, {_FRI: "83.4"})
+    calls: list[tuple[date, date]] = []
+
+    ok = ensure_fx_rates(session, dates=[_FRI], fetcher=_fixed_fetcher(FxRefreshResult(), calls))
+
+    assert ok is True
+    assert calls == []
+
+
+def test_trade_before_first_stored_rate_fetches_back(session: Session) -> None:
+    _seed(session, {_FRI: "83.4"})
+    trade = _FRI - timedelta(days=14)  # before the first stored rate
+    calls: list[tuple[date, date]] = []
+    handler = _serving(_weekday_rates(trade - timedelta(days=10), trade))
+
+    rate = _stamp(session, trade, _http_fetcher(handler, calls))
+
+    assert calls == [(trade - timedelta(days=10), trade)]
+    assert rate == Decimal(80 + trade.day)
+
+
+def test_empty_cache_fetches_back_and_a_failed_fetch_refuses(session: Session) -> None:
+    calls: list[tuple[date, date]] = []
+    fetcher = _fixed_fetcher(FxRefreshResult(fetch_errors=1), calls)
+
+    assert _stamp(session, _SUN, fetcher) is None
+    assert calls == [(_SUN - timedelta(days=10), _SUN)]
+
+
+def test_date_inside_a_hole_fetches_from_the_hole(session: Session) -> None:
+    # Rates before and after a hole: the old check saw both ends and fetched nothing, so a
+    # trade inside the hole was stamped with the rate from before it, permanently.
+    hole_end = _MON + timedelta(weeks=4)
+    trade = _MON + timedelta(days=16)  # a Wednesday, 16 days after the last rate before the hole
+    _seed(session, {_MON: "81", hole_end: "90"})
+    calls: list[tuple[date, date]] = []
+    handler = _serving(_weekday_rates(_MON, hole_end))
+
+    rate = _stamp(session, trade, _http_fetcher(handler, calls))
+
+    assert calls == [(_MON + timedelta(days=1), trade)]
+    assert rate == Decimal(80 + trade.day)
+
+
+def test_a_second_backdated_trade_between_the_first_and_the_old_earliest_rate(
+    session: Session,
+) -> None:
+    earliest = date(2026, 6, 19)
+    _seed(session, {earliest: "83", earliest + timedelta(days=7): "84"})
+    handler = _serving(_weekday_rates(date(2026, 1, 1), earliest))
+    calls: list[tuple[date, date]] = []
+    fetcher = _http_fetcher(handler, calls)
+    first, second = date(2026, 3, 16), date(2026, 5, 15)
+
+    assert _stamp(session, first, fetcher) == Decimal(80 + first.day)
+    assert _stamp(session, second, fetcher) == Decimal(80 + second.day)
+
+    assert calls == [
+        (first - timedelta(days=10), first),
+        (first + timedelta(days=1), second),
+    ]
+
+
+def test_several_dates_fetch_once_from_the_oldest_stale_one(session: Session) -> None:
+    _seed(session, {_MON: "81", _MON + timedelta(weeks=8): "90"})
+    calls: list[tuple[date, date]] = []
+    handler = _serving(_weekday_rates(_MON, _MON + timedelta(weeks=8)))
+    dates = [_MON + timedelta(days=30), _MON + timedelta(days=16), _MON + timedelta(days=16)]
+
+    ok = ensure_fx_rates(session, dates=dates, fetcher=_http_fetcher(handler, calls))
+
+    assert ok is True
+    assert calls == [(_MON + timedelta(days=1), _MON + timedelta(days=30))]
+
+
+def test_dates_within_the_gap_of_a_non_newest_rate_fetch_nothing(session: Session) -> None:
+    # A weekend after a Friday rate that is not the newest cached rate is a plain carry-forward.
+    _seed(session, {_FRI: "83.4", _FRI + timedelta(days=7): "84"})
+    calls: list[tuple[date, date]] = []
+
+    ok = ensure_fx_rates(session, dates=[_SUN], fetcher=_fixed_fetcher(FxRefreshResult(), calls))
+
+    assert ok is True
+    assert calls == []
+
+
+def test_a_date_near_date_min_clamps_the_fetch_back(session: Session) -> None:
+    calls: list[tuple[date, date]] = []
+    on = date(1, 1, 5)
+
+    assert _stamp(session, on, _fixed_fetcher(FxRefreshResult(), calls)) is None
+    assert calls == [(date.min, on)]

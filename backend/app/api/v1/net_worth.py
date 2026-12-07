@@ -13,6 +13,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
+from app.api.date_bounds import require_plausible_date
 from app.api.deps import CurrentUserId, SessionDep
 from app.core import clock
 from app.schemas.net_worth import (
@@ -40,6 +41,7 @@ def get_net_worth_summary(
     ] = None,
 ) -> NetWorthSummaryResponse:
     """Return headline net worth, 30-day delta, 1-year delta, and asset vs liability breakdown."""
+    require_plausible_date(as_of, name="as_of")
     return compute_net_worth_summary(session, user_id=user_id, as_of=as_of)
 
 
@@ -55,6 +57,7 @@ def get_net_worth_timeline(
     ] = None,
 ) -> NetWorthTimelineResponse:
     """Return historical net worth timeseries points with breakdown and decimation."""
+    require_plausible_date(as_of, name="as_of")
     return compute_net_worth_timeline(session, user_id=user_id, range_str=range, as_of=as_of)
 
 

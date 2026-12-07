@@ -71,3 +71,22 @@ export function invalidateInvestmentAccounts(qc: QueryClient): void {
   qc.invalidateQueries({ queryKey: ["investment-accounts"] });
   qc.invalidateQueries({ queryKey: ["holdings"] });
 }
+
+/**
+ * Invalidate everything valued from prices, after a sync run lands (or a manual refresh
+ * finishes): holdings and their per-row values (`["holdings"]`), the portfolio tiles,
+ * performance and timeseries (`["portfolio"]`), the dashboard cards that fold in
+ * investments (`["dashboards"]`), net worth and its timeline (`["net-worth"]`), the
+ * rebalancing evaluation, which weighs holdings by value (`["rebalancing"]`), and the
+ * instrument list, whose rows carry `current_nav` (`["instruments"]`).
+ *
+ * Call this from the price-status hook and the refresh button, never per component.
+ */
+export function invalidatePrices(qc: QueryClient): void {
+  qc.invalidateQueries({ queryKey: ["holdings"] });
+  qc.invalidateQueries({ queryKey: ["portfolio"] });
+  qc.invalidateQueries({ queryKey: ["dashboards"] });
+  qc.invalidateQueries({ queryKey: ["net-worth"] });
+  qc.invalidateQueries({ queryKey: ["rebalancing"] });
+  qc.invalidateQueries({ queryKey: ["instruments"] });
+}

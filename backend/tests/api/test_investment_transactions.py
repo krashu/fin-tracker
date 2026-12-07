@@ -16,7 +16,18 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Category, FxRateQuote, Instrument, RealisedLot, Transaction, User
+from app.api.deps import get_fx_fetcher
+from app.main import app
+from app.models import (
+    Category,
+    FxRateQuote,
+    Instrument,
+    InvestmentTransaction,
+    RealisedLot,
+    Transaction,
+    User,
+)
+from app.services.fx_service import FxFetcher, FxRefreshResult
 
 
 def _buy(instrument_id: int, **over: object) -> dict[str, object]:
@@ -187,7 +198,9 @@ def test_reinvestment_usd_without_cached_rate_422(
     inst = _usd_instrument(session, seeded_user)
     resp = client.post("/api/v1/investment-transactions/reinvestment", json=_reinvest(inst.id))
     assert resp.status_code == 422
-    assert "/fx/refresh" in resp.json()["detail"]
+    assert resp.json()["detail"] == (
+        "FX for 2025-12-19 isn't available yet; check the network or the proxy"
+    )
 
 
 def test_create_buy_roundtrips_decimals(
@@ -391,7 +404,125 @@ def test_usd_create_without_cached_rate_422(
     inst = _usd_instrument(session, seeded_user)
     resp = client.post("/api/v1/investment-transactions", json=_buy(inst.id))
     assert resp.status_code == 422
-    assert "/fx/refresh" in resp.json()["detail"]
+    assert resp.json()["detail"] == (
+        "FX for 2026-06-01 isn't available yet; check the network or the proxy"
+    )
+
+
+def _seed_usd_rate(session: Session, on: date, rate: str) -> None:
+    session.add(
+        FxRateQuote(
+            date=on, from_currency="USD", to_currency="INR", rate=Decimal(rate), source="seed"
+        )
+    )
+    session.flush()
+
+
+def _use_fetcher(fetcher: FxFetcher) -> None:
+    # The ``client`` fixture pops this override on teardown.
+    app.dependency_overrides[get_fx_fetcher] = lambda: fetcher
+
+
+def test_failed_fetch_with_gap_over_4_days_refuses(
+    client: TestClient, seeded_user: User, session: Session
+) -> None:
+    inst = _usd_instrument(session, seeded_user)
+    _seed_usd_rate(session, date(2026, 5, 11), "83.5")  # 3 weeks before the trade
+    calls: list[tuple[date, date]] = []
+
+    def down(s: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        return FxRefreshResult(fetch_errors=1)
+
+    _use_fetcher(down)
+    resp = client.post("/api/v1/investment-transactions", json=_buy(inst.id))
+
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == (
+        "FX for 2026-06-01 isn't available yet; check the network or the proxy"
+    )
+    assert calls == [(date(2026, 5, 12), date(2026, 6, 1))]
+    assert session.scalar(select(InvestmentTransaction.id)) is None
+
+
+def test_usd_create_commits_the_fetched_rates_with_the_row(
+    client: TestClient, seeded_user: User, session: Session
+) -> None:
+    inst = _usd_instrument(session, seeded_user)
+    _seed_usd_rate(session, date(2026, 5, 11), "83.5")
+
+    def fetcher(s: Session, start: date, end: date) -> FxRefreshResult:
+        s.add(
+            FxRateQuote(
+                date=end, from_currency="USD", to_currency="INR", rate=Decimal("84"), source="t"
+            )
+        )
+        s.flush()
+        return FxRefreshResult(rates_inserted=1)
+
+    _use_fetcher(fetcher)
+    resp = client.post("/api/v1/investment-transactions", json=_buy(inst.id))
+
+    assert resp.status_code == 201
+    assert resp.json()["fx_rate_to_inr"] == "84"
+    session.expire_all()
+    assert session.scalar(select(FxRateQuote.rate).where(FxRateQuote.date == date(2026, 6, 1))) == (
+        Decimal("84")
+    )
+
+
+def test_usd_trade_in_a_cached_hole_is_fetched_and_stamped_with_its_own_rate(
+    client: TestClient, seeded_user: User, session: Session
+) -> None:
+    inst = _usd_instrument(session, seeded_user)
+    _seed_usd_rate(session, date(2026, 5, 11), "83.5")
+    _seed_usd_rate(session, date(2026, 6, 29), "90")
+    calls: list[tuple[date, date]] = []
+
+    def fetcher(s: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        s.add(
+            FxRateQuote(
+                date=end, from_currency="USD", to_currency="INR", rate=Decimal("84"), source="t"
+            )
+        )
+        s.flush()
+        return FxRefreshResult(rates_inserted=1)
+
+    _use_fetcher(fetcher)
+    resp = client.post("/api/v1/investment-transactions", json=_buy(inst.id))
+
+    assert resp.status_code == 201
+    assert resp.json()["fx_rate_to_inr"] == "84"
+    assert calls == [(date(2026, 5, 12), date(2026, 6, 1))]
+
+
+def test_usd_trade_dated_near_date_min_is_422_not_500(
+    client: TestClient, seeded_user: User, session: Session
+) -> None:
+    inst = _usd_instrument(session, seeded_user)
+    resp = client.post("/api/v1/investment-transactions", json=_buy(inst.id, date="0001-01-05"))
+    assert resp.status_code == 422
+    assert resp.json()["detail"] == (
+        "FX for 0001-01-05 isn't available yet; check the network or the proxy"
+    )
+
+
+def test_inr_trade_never_fetches(
+    client: TestClient, seeded_user: User, instrument: Instrument
+) -> None:
+    calls: list[tuple[date, date]] = []
+
+    def fetcher(s: Session, start: date, end: date) -> FxRefreshResult:
+        calls.append((start, end))
+        return FxRefreshResult(fetch_errors=1)
+
+    _use_fetcher(fetcher)
+    resp = client.post("/api/v1/investment-transactions", json=_buy(instrument.id))
+
+    assert resp.status_code == 201
+    assert resp.json()["fx_rate_to_inr"] == "1"
+    assert calls == []
 
 
 def test_unknown_instrument_422(client: TestClient, seeded_user: User) -> None:
@@ -836,3 +967,80 @@ def test_unlink_does_not_recreate_archived_investment_category_and_reverts_spend
         )
     ).all()
     assert active_inv == []
+
+
+def test_relink_to_another_spend_reverts_the_first_spend(
+    client: TestClient, seeded_user: User, instrument: Instrument, session: Session
+) -> None:
+    """Re-pointing an investment from debit A to debit B unlinks A: A must not stay stuck in
+    Investments & Savings with nothing linked to it."""
+    _, spend_a = _make_bank_account_and_debit(client, amount_paise=-100_000)
+    _, spend_b = _make_bank_account_and_debit(client, amount_paise=-100_000)
+    inv_id = client.post(
+        "/api/v1/investment-transactions",
+        json=_buy(instrument.id, linked_spend_txn_id=spend_a),
+    ).json()["id"]
+
+    res = client.patch(
+        f"/api/v1/investment-transactions/{inv_id}", json={"linked_spend_txn_id": spend_b}
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["linked_spend_txn_id"] == spend_b
+
+    session.expire_all()
+    names = {}
+    for key, spend_id in (("a", spend_a), ("b", spend_b)):
+        row = session.scalar(select(Transaction).where(Transaction.id == spend_id))
+        assert row is not None
+        cat = session.scalar(select(Category).where(Category.id == row.category_id))
+        assert cat is not None
+        names[key] = cat.name
+    assert names == {"a": "Other", "b": "Investments & Savings"}
+
+
+def test_link_refuses_negative_income_reversal_and_unconfirmed_spend(
+    client: TestClient, seeded_user: User, instrument: Instrument, session: Session
+) -> None:
+    """ADR-0009: a negative income is a reversal, not an outgoing debit. A pending import row
+    is not on the board yet. Neither may be linked to an investment."""
+    _, reversal_id = _make_bank_account_and_debit(client, amount_paise=-100_000)
+    reversal = session.scalar(select(Transaction).where(Transaction.id == reversal_id))
+    assert reversal is not None
+    reversal.transaction_type = "income"
+    _, pending_id = _make_bank_account_and_debit(client, amount_paise=-100_000)
+    pending = session.scalar(select(Transaction).where(Transaction.id == pending_id))
+    assert pending is not None
+    pending.confirmed_at = None
+    session.commit()
+
+    for bad_id in (reversal_id, pending_id):
+        res = client.post(
+            "/api/v1/investment-transactions",
+            json=_buy(instrument.id, linked_spend_txn_id=bad_id),
+        )
+        assert res.status_code == 422, res.text
+        assert "outgoing debit" in res.json()["detail"]
+
+
+def test_unlink_restores_the_auto_category_of_an_imported_spend(
+    client: TestClient, seeded_user: User, instrument: Instrument, session: Session
+) -> None:
+    """A debit the importer auto-tagged goes back to that category on unlink, not to Other."""
+    cat_id = client.post("/api/v1/categories", json={"name": "SIP Platform Fees"}).json()["id"]
+    _, spend_id = _make_bank_account_and_debit(client, amount_paise=-100_000)
+    spend = session.scalar(select(Transaction).where(Transaction.id == spend_id))
+    assert spend is not None
+    spend.category_id = cat_id
+    spend.auto_category_id = cat_id
+    session.commit()
+
+    inv_id = client.post(
+        "/api/v1/investment-transactions",
+        json=_buy(instrument.id, linked_spend_txn_id=spend_id),
+    ).json()["id"]
+    assert client.post(f"/api/v1/investment-transactions/{inv_id}/unlink").status_code == 200
+
+    session.expire_all()
+    spend_after = session.scalar(select(Transaction).where(Transaction.id == spend_id))
+    assert spend_after is not None
+    assert spend_after.category_id == cat_id

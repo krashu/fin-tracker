@@ -31,6 +31,7 @@ describe("investments metadata & constants", () => {
       asset_class: "indian_equity",
       exchange: "NSE",
       currency: "INR",
+      pricing_mode: "market",
       isin: null,
       current_nav: null,
       nav_updated_at: null,

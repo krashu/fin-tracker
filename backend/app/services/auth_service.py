@@ -159,7 +159,7 @@ def has_registered_user(session: Session) -> bool:
     """Has any real user registered yet? (ADR-0003 rule 12's first-user bootstrap.)
 
     A real user is a non-guest with an email other than the demo account's — the
-    demo row is stamped on every install by migration 0017, and guests are
+    demo row is seeded on every install by the baseline migration, and guests are
     throwaway, so neither closes first-user registration. An identity lookup on
     ``users``, exempt from the user_id predicate rule.
     """

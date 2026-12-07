@@ -1,17 +1,17 @@
-"""Benchmark reference data + NAV cache (PRD §F8 view 5, §Data model).
+"""Benchmark reference data (PRD §F8 view 5, §Data model).
 
 A ``benchmarks`` row is a curated INR index *fund* (TRI growth NAV, post-expense)
 the user measures their portfolio against — **global reference data, no ``user_id``**
-(every user compares against the same catalog, seeded by migration 0014).
-``benchmark_nav`` is that fund's daily NAV history, backfilled from mfapi at seed
-time (``benchmark_service.refresh_benchmark_navs``) and *read* on the
-``GET /portfolio/performance`` path — never fetched there.
+(every user compares against the same catalog, seeded by the baseline migration).
+That fund's daily NAV history lives in the shared price store under the price key
+``AMFI:<amfi_code>`` (ADR-0022): the price sync fetches it, the chart and
+``GET /portfolio/performance`` read it, and neither fetches.
 
 * ``amfi_code`` — the AMFI scheme code (mfapi keys on the same code). It points at the
   **growth** scheme so the replay prices off total-return NAV, not a div-payout series.
 * ``inception_date`` — optional display metadata. The *effective* pricing inception the
-  counterfactual clamps to is the earliest cached ``benchmark_nav.nav_date``
-  (authoritative once backfilled), not this column.
+  counterfactual clamps to is the earliest stored close of the key (authoritative once
+  synced), not this column.
 * ``archived_at`` — house soft-delete idiom (``GET /benchmarks`` filters ``IS NULL``).
   v1 ships no benchmarks CRUD, so nothing writes it yet — present for §Data-model
   fidelity + the list filter (foreseeable delete), per the long-term-over-surgical call.
@@ -23,15 +23,13 @@ portability reason as the spend/instrument tables (VARCHAR + CHECK, no native EN
 from __future__ import annotations
 
 from datetime import date, datetime
-from decimal import Decimal
 from typing import Literal, get_args
 
-from sqlalchemy import Date, Enum, ForeignKey, Index, String
+from sqlalchemy import Date, Enum, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.account import CurrencyStr
 from app.models.base import Base, TimestampMixin
-from app.models.types import PriceNative
 
 BenchmarkKindStr = Literal["index_fund"]
 
@@ -66,24 +64,3 @@ class Benchmark(Base, TimestampMixin):
     )
     inception_date: Mapped[date | None] = mapped_column(Date, default=None)
     archived_at: Mapped[datetime | None] = mapped_column(default=None)
-
-
-class BenchmarkNav(Base, TimestampMixin):
-    __tablename__ = "benchmark_nav"
-    __table_args__ = (
-        # Dedup + the forward-pricing lookup index (WHERE benchmark_id=? ORDER BY
-        # nav_date). Named explicitly (not an auto-named UniqueConstraint, whose
-        # convention would drop nav_date from the name) — mirrors 0007's
-        # uq_investment_transactions_id_user shape.
-        Index(
-            "uq_benchmark_nav_benchmark_id_nav_date",
-            "benchmark_id",
-            "nav_date",
-            unique=True,
-        ),
-    )
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    benchmark_id: Mapped[int] = mapped_column(ForeignKey("benchmarks.id"))
-    nav_date: Mapped[date] = mapped_column(Date)
-    nav: Mapped[Decimal] = mapped_column(PriceNative())

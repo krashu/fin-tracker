@@ -39,8 +39,8 @@ class MerchantAlias(Base, TimestampMixin):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
-    # 512 to match merchant_tag_map / merchant_label_map's merchant_normalized
-    # (migration 0020). The rules routes refuse a pattern or canonical that normalizes
+    # 512 to match merchant_tag_map / merchant_label_map's merchant_normalized.
+    # The rules routes refuse a pattern or canonical that normalizes
     # past this width (ADR-0006 rule 3b; services.merchant.MERCHANT_MAX_CHARS).
     pattern: Mapped[str] = mapped_column(String(512))
     canonical: Mapped[str] = mapped_column(String(512))

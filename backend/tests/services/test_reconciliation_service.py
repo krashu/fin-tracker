@@ -4,7 +4,7 @@ Exercises ``app.services.reconciliation_service.auto_link_cc_bill`` directly
 against an in-memory session — no TestClient, no router. Integration through
 ``POST /imports/{batch_id}/commit`` lives in ``tests/api/test_imports_review.py``.
 
-The composite FK from migration 0005 is the only DB invariant under test
+The composite pair FK is the only DB invariant under test
 here; cross-user isolation is locked elsewhere (the FK + the query's
 ``user_id`` filter) and intentionally not re-tested per CLAUDE.md §2.
 """
@@ -191,7 +191,7 @@ def test_no_op_on_ineligible_inputs(
         # Already-paired: use a separate dummy partner so the FK is satisfied;
         # we expect step-1 short-circuit to return BEFORE any further checks.
         # A paired row is a transfer (ADR-0002 rule 8, CHECK paired_is_transfer),
-        # so since 0038 step 1 is redundant with the step-2 type gate; it stays as
+        # so step 1 is redundant with the step-2 type gate; it stays as
         # the cheap idempotence check it was written as.
         partner = _make_bank_transfer_row(session, user.id, bank, fingerprint="fp-partner")
         cc_row = _make_cc_payment_row(

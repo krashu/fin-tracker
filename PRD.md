@@ -574,8 +574,7 @@ would produce wrong totals.
   into user-facing `"Investments & Savings"` with `nature="excluded"`) and **8 flat income roots**
   (removing the legacy `"Income ->"` wrapper and adding `"Redemptions & Maturities"` with
   `nature="excluded"`). Each `kind` has a root **"Other"**, and **Cashback** is a *spend*-kind
-  category, not income ([ADR-0013](docs/adr/0013-cashback-is-a-rebate.md)). Existing users were
-  upgraded across migrations `0034`, `0049`, and `0055`.
+  category, not income ([ADR-0013](docs/adr/0013-cashback-is-a-rebate.md)).
 - **1-hop inheritance (`color`, `nature`, `icon`).** A subcategory with `color IS NULL` renders in its parent's hue (`display_color`); only the stacked category-trend drilldown separates siblings by rotating the palette (ADR-0012 rule 7). Every seeded subcategory carries `color=NULL` and `icon=NULL` (and `nature=NULL` unless explicitly overridden, e.g. `"Parents & Family"` -> `fixed`) — `tests/test_migration_parity.py` enforces provisioning parity.
 - Note "Transfer" is **not** a category name — that moved to the `transaction_type`
   dimension. "Other" (`role="fallback"`) exists **twice**, once per `kind`, and each is an **unarchivable root** whose `nature` is locked (`variable` on `spend`, `null` on `income`): archiving, renaming, parenting, or changing its `nature` is a 422. `"Cashback"` (`role="cashback"`) remains a `spend`-kind rebate ([ADR-0013](docs/adr/0013-cashback-is-a-rebate.md)) and refuses `nature="excluded"` (422). `kind` participates in the active-name unique index, so a name-only lookup for the fallback is ambiguous and must also filter `kind`.
@@ -614,11 +613,9 @@ would produce wrong totals.
   - `isin` (nullable, e.g. `INF209K01YV4`) + `amfi_code` (nullable) — identity keys that
     match an Indian MF to its AMFI NAVAll row. `isin` comes from the import CSV *or* the
     Add-instrument form — write-once either way (fill-if-null on create, 422 on a
-    conflicting PATCH; delete and re-create to change it), because without it a
-    hand-registered fund can never be auto-priced. `amfi_code` is back-filled from NAVAll
-    on first NAV match, and that first match reports the matched scheme name so a
-    mistyped-but-valid ISIN shows up instead of silently pricing the holding off another
-    fund.
+    conflicting PATCH; delete and re-create to change it), because without it (or an
+    `amfi_code`) a hand-registered fund has no price key and can never be auto-priced. The
+    price sync resolves the ISIN to its AMFI scheme code through the NAVAll file.
   - `name`, `asset_class` (`indian_equity` / `indian_mf` / `us_equity` / `us_etf` /
     `fd` / `bond` / `nps` / `gold` / `other`).
   - `currency` (`INR` or `USD` in v1). `us_equity` / `us_etf` must be USD and `indian_equity` /
@@ -626,11 +623,13 @@ would produce wrong totals.
     instrument API (422) and the investment CSV parser (row skipped); `fd`, `bond`, `gold` and
     `other` take either.
   - `exchange` (`NSE` / `BSE` / `MFCentral` / `NASDAQ` / `NYSE` / `OTHER`).
-  - `current_nav` (in native currency) + `nav_updated_at`. v1 auto-prices Indian MFs,
-    Indian equities, US equities and US ETFs: Indian-MF NAVs from AMFI NAVAll (matched
-    by `isin`), the rest from a public quote source (Yahoo, by `symbol` / `isin`) —
-    `nav_snapshot_service._QUOTE_CLASSES` is the authoritative list. Only the classes
-    with no auto source — fd / bond / nps / gold / other — stay user-entered. USD
+  - `current_nav` (in native currency) + `nav_updated_at`: the user's own dated
+    valuation, written by the instrument create / update routes. Market prices
+    live in the price store, not here. The price sync auto-prices Indian MFs, Indian
+    equities, US equities and US ETFs (AMFI NAVAll / mfapi for MFs, Yahoo for the rest)
+    and gold ETFs listed on NSE or BSE; `price_key_for` is the authoritative routing
+    ([ADR-0022](docs/adr/0022-one-price-store-and-refresh-pass.md)). Only the classes
+    with no feed — fd / bond / nps / off-exchange gold / other — stay user-entered. USD
     holdings roll up through the FX layer below (not deferred).
 - **`investment_transactions`** — `date`, `instrument_id`, `transaction_type`
   (buy / sell / sip / dividend / bonus / split / switch_in / switch_out), `units`,
@@ -660,10 +659,12 @@ would produce wrong totals.
   donut splits into `indian_equity`, `indian_mf`, `us_equity`, `us_etf`, etc.
 - **Benchmark / performance** (v1, scalar): a `benchmarks` reference table — curated index
   *funds* (INR, TRI growth NAV, post-expense) keyed by AMFI scheme code — plus a
-  `benchmark_nav` price cache. The "am I beating the market" answer replays the user's
-  exact signed cashflows into a chosen benchmark fund and reports
-  `alpha = portfolio_xirr − benchmark_xirr` and the rupee gap. Benchmark NAV history is
-  backfilled at seed time, **never fetched on the request hot path**. Surfaced by F8 view 5.
+  the benchmark's NAV history in the shared price store under `AMFI:<scheme code>`
+  ([ADR-0022](docs/adr/0022-one-price-store-and-refresh-pass.md)). The "am I beating the
+  market" answer replays the user's exact signed cashflows into a chosen benchmark fund and
+  reports `alpha = portfolio_xirr − benchmark_xirr` and the rupee gap. Benchmark NAV history
+  is filled by the price sync, **never fetched on the request hot path**. Surfaced by F8
+  view 5.
 
 **Transaction-type rules** (these need to be explicit or the math breaks):
 
@@ -794,7 +795,8 @@ actually needed.
    the benchmark XIRR (your exact cashflows replayed into a chosen INR index *fund* — TRI
    growth NAV, post-expense, labelled as a fund, not the raw index), the **alpha**
    (difference in % points), and the **rupee gap** ("you have ₹Y; the index fund would be
-   ₹X"). Computed query-time from the F7 cashflows + the `benchmark_nav` cache. A moving
+   ₹X"). Computed query-time from the F7 cashflows + the benchmark's stored closes (key
+   `AMFI:<scheme code>`, [ADR-0022](docs/adr/0022-one-price-store-and-refresh-pass.md)). A moving
    portfolio-vs-benchmark *line chart* and the up-to-3-benchmark overlay are **deferred to
    a later milestone**: a time-series portfolio curve needs dense per-holding historical
    NAV (see §Roadmap), and the cheap money-weighted shortcut degenerates to a misleading
@@ -822,16 +824,16 @@ the category trend.) The v1.1 dashboard depends on the same underlying APIs — 
 **What "live" actually means in v1** — and what it doesn't:
 
 - "Live" = **the dashboard reflects the latest saved data without me hitting reload**.
-  It does *not* mean ticking market prices. v1 NAVs are refreshed on demand, not streamed:
-  a manual-trigger snapshot — the sync icon on **/portfolio** (NAVs + benchmarks) or
-  **/holdings** (NAVs only), hitting `POST /instruments/refresh-navs` — fetches
-  Indian-MF NAVs from AMFI NAVAll and Indian-equity / US-equity / US-ETF prices from a
-  public quote source, while the classes with no auto source (fd / bond / nps / gold /
-  other) stay user-entered. "Today's change" means
+  It does *not* mean ticking market prices. Prices are daily closes, not streamed: the
+  server syncs them once a day at 10:30 IST, plus a catch-up at start, and the sync icon
+  on **/portfolio** and **/holdings** asks for a run now (`POST /api/v1/prices/refresh`;
+  `GET /api/v1/prices/status` reports the last run). The classes with no feed (fd / bond /
+  nps / off-exchange gold / other) stay user-entered. See
+  [ADR-0022](docs/adr/0022-one-price-store-and-refresh-pass.md). "Today's change" means
   *today's NAV* minus *the most recent NAV before today*. If there's no NAV for today,
   today's change is "no data" — not a stale number. (`nav_updated_at` records the NAV's
-  *valuation date* on every write path — the source's NAV date for auto-snapshot
-  holdings, the client's `nav_as_of` for manually-entered ones — so the change math and
+  *valuation date* — the client's `nav_as_of` for a manually-entered price — and a
+  synced close carries its own session date in the price store, so the change math and
   the staleness flags read one meaning, not two.)
 - **Propagation mechanism**: TanStack Query holds the cache.
   - On mutation (save transaction, update NAV): the client calls
@@ -999,8 +1001,8 @@ realised_lots (id, user_id, sell_txn_id, buy_txn_id, units, cost_native_paise,
 fx_rates (id, date, from_currency, to_currency, rate, source)
 benchmarks (id, name, kind ('index_fund'), amfi_code, currency, inception_date,
             archived_at)
-benchmark_nav (id, benchmark_id, nav_date, nav)   -- column is nav_date, NOT date.
-                                                 -- Price cache, backfilled at seed time
+-- A benchmark's NAV history is not a table of its own: it lives in the shared price store
+-- under the key AMFI:<amfi_code> (ADR-0022).
 ```
 
 - All amounts stored as `paise` / `cents` (int64) to dodge float precision issues.
@@ -1010,8 +1012,9 @@ benchmark_nav (id, benchmark_id, nav_date, nav)   -- column is nav_date, NOT dat
 - `user_id` present on every owned table. It is a **UUID** (`users.id` is a UUID PK,
   `default=uuid.uuid4`) — there is no integer `1`. The seeded v1 user is the fixed UUID
   `00000000-0000-0000-0000-000000000001`. A data migration or raw aggregate that emits
-  `user_id = 1` will not bind. Global reference tables (`fx_rates`, `benchmarks`,
-  `benchmark_nav`) deliberately carry no `user_id` — see ADR-0003.
+  `user_id = 1` will not bind. Global reference tables (`fx_rates`, `benchmarks`, and the
+  shared price store's `market_*` and `price_sync_runs` tables) deliberately carry no
+  `user_id` — see ADR-0003.
 - **No `portfolio_cache` or `balance_snapshots` in v1**: `pyxirr` recomputes
   cold-XIRR in milliseconds for <100 holdings; net-worth is a query-time aggregate.
   Both tables would add complexity (invalidation logic, snapshot scheduling) for no
@@ -1213,7 +1216,7 @@ to see in a serious Python+TypeScript repo are committed scope, not "nice to hav
 - `frontend/components/ui/` — shadcn/ui copy-pasted components (Button, Card, Table, Dialog, Form, Chart, etc.).
 - `frontend/components/dashboard/` — chart components (`SpendByCategory.tsx`, `NetWorthTrend.tsx`, `PortfolioBreakdown.tsx`, `PortfolioTiles.tsx`).
 - `frontend/lib/api/client.ts` — thin typed `fetch` wrapper; the consumed schemas are hand-mirrored from the Pydantic models in `backend/app/schemas/` (count + tsc caveat: §Tech stack).
-- `frontend/lib/queries/invalidate.ts` — the shared post-mutation cache-invalidation helpers. There are no `use*` query hooks: components call `useQuery` directly with a shared key convention, so `["dashboards"]`-prefixed invalidation is what makes writes refresh reads (§F9).
+- `frontend/lib/queries/invalidate.ts` — the shared post-mutation cache-invalidation helpers. Components call `useQuery` directly with a shared key convention, so `["dashboards"]`-prefixed invalidation is what makes writes refresh reads (§F9). A `use*` hook wraps a query only where several components share it (`usePriceStatus` in `lib/queries/prices.ts`, `useAvailableYears`, `usePortfolioTimeseries`).
 
 ## Maintenance posture
 
@@ -1281,8 +1284,10 @@ next milestone never ships):**
   (The 5th v1 view, portfolio-vs-benchmark, lands in v0.6.5 — it needs the NAV snapshot first.)
 - **v0.6.5 — portfolio vs benchmark (scalar alpha).** Add `instruments.isin` / `amfi_code`,
   the manual-trigger NAV snapshot (AMFI NAVAll for MFs + a public Indian-equity quote
-  source), the `benchmarks` / `benchmark_nav` tables
-  (seed-time NAV backfill), and `GET /portfolio/performance` → KPI tiles on the portfolio
+  source), the `benchmarks` table
+  (its NAVs sync into the shared price store,
+  [ADR-0022](docs/adr/0022-one-price-store-and-refresh-pass.md)), and
+  `GET /portfolio/performance` → KPI tiles on the portfolio
   page. The "am I beating the market" number; the moving line chart stays deferred (Roadmap).
   (Promotes `httpx` to a prod dep here, ahead of its v0.5 FX use.)
 - **v0.7 — export + Drive sync.** CSV export, Drive OAuth, manual sync.
@@ -1501,22 +1506,20 @@ End-to-end test once built:
      `fx_rate_to_inr` and invested INR. A USD row with no cached rate on or before its date
      is refused, never stamped at 1, and an instrument the file would have created for it
      alone is not left behind (a re-upload after `POST /fx/refresh` creates it).
-   - **NAV / price snapshot**: trigger the snapshot (the sync icon on /portfolio or
-     /holdings) →
-     a held Indian MF's `current_nav` + `nav_updated_at` update from AMFI NAVAll (matched by
-     `isin`) and a held Indian equity's price updates from the public quote source (by
-     `symbol` / `isin`); the response reports `catalogue_staleness_days` and
-     `null_nav_count` (no silently stale valuation). That number covers every active
-     priced instrument, exited ones included — `GET /portfolio/performance`'s
-     `nav_staleness_days` is the same arithmetic over what you still hold, so the two
-     legitimately differ and are named apart.
+   - **Price sync**: press the sync icon on /portfolio or /holdings (`POST
+     /api/v1/prices/refresh`) → a held Indian MF's close lands in the price store from
+     AMFI NAVAll / mfapi (matched by `isin`) and a held equity's close from Yahoo (by
+     exchange and `symbol`), `/holdings` then shows `price_source: "market"`, and
+     `GET /api/v1/prices/status` reports the run and any feed problem as a category.
+     `GET /portfolio/performance`'s `nav_staleness_days` ages those closes over what
+     you still hold, so a stale valuation is never silent.
    - **A hand-priced NAV is dated, not timestamped**: register an `fd` instrument with a
      `current_nav` and `nav_as_of` = today − 90 → `GET /portfolio/performance` reports
      `nav_staleness_days == 90` and the page renders the stale-valuation caveat. Re-`PATCH`
      the same price with a corrected `nav_as_of` → the stamp moves even though the price
      did not. `nav_as_of` in the future, or without a `current_nav`, is a 422; clearing the
      price clears the date. (Before this, the manual path stamped write time, so the answer
-     was 0 and no caveat showed — for exactly the asset classes no refresh can fix.)
+     was 0 and no caveat showed — for exactly the asset classes no price feed covers.)
    - **Portfolio vs benchmark (scalar alpha)**: with a seeded portfolio, `GET
      /portfolio/performance` returns portfolio XIRR, the chosen index fund's benchmark XIRR
      (your cashflows replayed in), the alpha (% points), and the rupee gap. The benchmark
@@ -1738,13 +1741,10 @@ End-to-end test once built:
     - **Archive with reassign.** Archive a category and choose another live category of the
       same kind → its transactions move in one bulk gesture that teaches once per merchant;
       reassigning to the other kind is a 422.
-    - **Migration parity, both directions.** `alembic upgrade head` on a database seeded
-      with the pre-0033 flat defaults produces the *same* `(name, kind, parent_id IS NOT
-      NULL, color)` set as `provision_default_categories` does for a fresh registrant —
-      a migrated user and a new user must not render the same taxonomy in different
-      colours. Then tag a transaction to a seeded subcategory and `alembic downgrade 0033`
-      → the downgrade must not orphan or delete that transaction's category, and must not
-      clear `parent_id` on a hierarchy the *user* authored.
+    - **Migration parity.** `alembic upgrade head` gives the v1 user the *same*
+      `(name, kind, parent_id IS NOT NULL, color)` set as `provision_default_categories`
+      does for a fresh registrant — a migrated user and a new user must not render the
+      same taxonomy in different colours.
     - **Rollup arithmetic.** With a parent holding direct spend *and* two children, one of
       which has a refund: the F8 parent bar, the subcategory drilldown (including the
       parent's own direct spend as its own row), and the transaction list reached by

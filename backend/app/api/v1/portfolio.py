@@ -4,7 +4,8 @@ Read-only aggregates: current value / invested / unrealized P&L, asset-class all
 money-weighted return (XIRR), and the scalar "am I beating the market" alpha vs a chosen
 index fund. Computation lives in :mod:`app.services.portfolio_service` /
 :mod:`app.services.performance_service`; the routes stamp the valuation date (today) and
-delegate. The performance read touches only the cached ``benchmark_nav`` — never mfapi.
+delegate. Both benchmark legs read the stored closes of ``AMFI:<scheme code>`` (ADR-0022) —
+never the network.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from datetime import date
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
 
+from app.api.date_bounds import require_plausible_date
 from app.api.deps import CurrentUserId, SessionDep
 from app.core import clock
 from app.models import Benchmark, InvestmentAccount
@@ -45,8 +47,8 @@ def portfolio_performance(
     """Scalar alpha vs a benchmark index fund (PRD §F8 view 5).
 
     ``benchmark_id`` defaults to the first catalog benchmark (Nifty 50). Unknown /
-    archived ids → 404. The number is computed from the F7 cashflows + the cached
-    ``benchmark_nav`` — no network on this path.
+    archived ids → 404. The number is computed from the F7 cashflows + the stored closes
+    of the benchmark's ``AMFI:<scheme code>`` key — no network on this path.
     """
     stmt = select(Benchmark).where(Benchmark.archived_at.is_(None))
     if benchmark_id is not None:
@@ -69,13 +71,14 @@ def portfolio_timeseries(
     from_date: date | None = None,
     to_date: date | None = None,
     benchmark_id: int | None = None,
-    persist: bool = False,
 ) -> PortfolioTimeseriesResponse:
     """Forward-sweep valuation and unitized TWR timeseries (PRD §F8/§F9, Milestone 2 Phase 4).
 
     Returns daily calendar points (portfolio value, invested capital, unitized TWR index,
     counterfactual benchmark value) and period performance summary metrics.
     """
+    require_plausible_date(from_date, name="from_date")
+    require_plausible_date(to_date, name="to_date")
     if from_date and to_date and from_date > to_date:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -101,31 +104,24 @@ def portfolio_timeseries(
                 detail=f"investment account {account_id} not found",
             )
 
+    # The key is the one the price sync tracks for the benchmark (ADR-0022 rules 8 and 18).
+    # ``INDEX:NSEI`` stands in only while no benchmark is active.
     benchmark_key: str | None = "INDEX:NSEI"
     benchmark_name: str | None = "Nifty 50"
+    active = select(Benchmark).where(Benchmark.archived_at.is_(None))
     if benchmark_id is not None:
-        bench = session.scalar(
-            select(Benchmark).where(Benchmark.id == benchmark_id, Benchmark.archived_at.is_(None))
-        )
+        bench = session.scalar(active.where(Benchmark.id == benchmark_id))
         if bench is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"benchmark {benchmark_id} not found",
             )
-        benchmark_name = bench.name
-        if bench.kind == "nifty_50":
-            benchmark_key = "INDEX:NSEI"
-        elif bench.kind == "sp_500":
-            benchmark_key = "INDEX:GSPC"
-        else:
-            benchmark_key = "INDEX:NSEI"
     else:
-        first_bench = session.scalar(
-            select(Benchmark).where(Benchmark.archived_at.is_(None)).order_by(Benchmark.id.asc())
-        )
-        if first_bench:
-            benchmark_id = first_bench.id
-            benchmark_name = first_bench.name
+        bench = session.scalar(active.order_by(Benchmark.id.asc()))
+    if bench is not None:
+        benchmark_id = bench.id
+        benchmark_key = f"AMFI:{bench.amfi_code}"
+        benchmark_name = bench.name
 
     return get_or_compute_portfolio_timeseries(
         session=session,
@@ -137,5 +133,4 @@ def portfolio_timeseries(
         benchmark_key=benchmark_key,
         benchmark_id=benchmark_id,
         benchmark_name=benchmark_name,
-        persist=persist,
     )

@@ -68,11 +68,10 @@ describe("portfolio-timeseries API", () => {
       from_date: "2026-01-01",
       to_date: "2026-01-31",
       benchmark_id: 2,
-      persist: true,
     });
 
     expect(client.request).toHaveBeenCalledWith(
-      "/portfolio/timeseries?scope=account&account_id=42&from_date=2026-01-01&to_date=2026-01-31&benchmark_id=2&persist=true",
+      "/portfolio/timeseries?scope=account&account_id=42&from_date=2026-01-01&to_date=2026-01-31&benchmark_id=2",
     );
   });
 });

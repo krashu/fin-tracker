@@ -17,7 +17,7 @@ const matureSummary: PortfolioSummaryResponse = {
   hpr: 0.182,
   duration_days: 420,
   holdings_count: 2,
-  null_nav_count: 0,
+  trade_priced_count: 0,
   fx_unavailable_count: 0,
   allocations: [
     { asset_class: "indian_equity", value_paise: 5000000 },
@@ -38,7 +38,7 @@ const shortHoldingSummary: PortfolioSummaryResponse = {
   hpr: 0.045,
   duration_days: 85,
   holdings_count: 1,
-  null_nav_count: 0,
+  trade_priced_count: 0,
   fx_unavailable_count: 0,
   allocations: [{ asset_class: "indian_equity", value_paise: 5200000 }],
   holding_xirr: [],
@@ -102,5 +102,41 @@ describe("PortfolioSummary", () => {
     // Asset: and FX: should not appear
     expect(screen.queryByText("Asset:")).not.toBeInTheDocument();
     expect(screen.queryByText("FX:")).not.toBeInTheDocument();
+  });
+
+  it("labels trade-priced holdings and left-out holdings in the value tile", async () => {
+    server.use(
+      http.get("*/api/v1/portfolio/summary", () =>
+        HttpResponse.json({
+          ...matureSummary,
+          trade_priced_count: 1,
+          fx_unavailable_count: 2,
+        }),
+      ),
+    );
+
+    renderWithProviders(<PortfolioSummary />);
+
+    expect(
+      await screen.findByText(
+        /2 holdings · 1 at last trade price · 2 unpriced \(left out\)/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    ["trade-priced", { trade_priced_count: 2 }],
+    ["unpriced", { fx_unavailable_count: 1 }],
+  ])("does not say prices are up to date while holdings are %s", async (_label, over) => {
+    server.use(
+      http.get("*/api/v1/portfolio/summary", () =>
+        HttpResponse.json({ ...matureSummary, ...over }),
+      ),
+    );
+
+    renderWithProviders(<PortfolioSummary />);
+
+    expect(await screen.findByText(/2 holdings/)).toBeInTheDocument();
+    expect(screen.queryByText("Prices up to date")).not.toBeInTheDocument();
   });
 });

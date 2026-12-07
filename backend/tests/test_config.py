@@ -11,6 +11,7 @@ deterministic regardless of local env.
 from __future__ import annotations
 
 import sys
+from datetime import time
 from pathlib import Path
 
 import pytest
@@ -159,3 +160,60 @@ def test_make_engine_creates_missing_sqlite_parent_dir(tmp_path: Path) -> None:
         assert res == 1
     assert db_file.exists()
     eng.dispose()
+
+
+@pytest.mark.parametrize(
+    ("mode", "legacy", "expected"),
+    [
+        ("manual", "true", "manual"),  # PRICE_REFRESH_MODE wins over the legacy flag
+        ("auto", "false", "auto"),
+        ("off", None, "off"),
+        (None, "false", "manual"),  # the legacy flag alone only turns the schedule off
+        (None, "true", "auto"),
+        (None, None, "auto"),
+    ],
+)
+def test_refresh_modes(
+    monkeypatch: pytest.MonkeyPatch, mode: str | None, legacy: str | None, expected: str
+) -> None:
+    for name, value in (("PRICE_REFRESH_MODE", mode), ("NAV_AUTO_REFRESH_ENABLED", legacy)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    settings = Settings(_env_file=None, cors_allowed_origins=_VALID_CORS)
+
+    assert settings.effective_price_refresh_mode == expected
+
+
+def test_fetch_timeout_reads_the_new_env_name_and_the_old_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def timeout() -> float:
+        return Settings(_env_file=None, cors_allowed_origins=_VALID_CORS).price_fetch_timeout_secs
+
+    monkeypatch.delenv("PRICE_FETCH_TIMEOUT_SECS", raising=False)
+    monkeypatch.delenv("NAV_FETCH_TIMEOUT_SECS", raising=False)
+    assert timeout() == 5.0
+    monkeypatch.setenv("NAV_FETCH_TIMEOUT_SECS", "9")  # an existing .env keeps working
+    assert timeout() == 9.0
+    monkeypatch.setenv("PRICE_FETCH_TIMEOUT_SECS", "3")
+    assert timeout() == 3.0
+
+
+def test_refresh_at_defaults_to_ten_thirty_ist(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PRICE_REFRESH_AT", raising=False)
+    assert Settings(_env_file=None, cors_allowed_origins=_VALID_CORS).price_refresh_at == time(
+        10, 30
+    )
+    monkeypatch.setenv("PRICE_REFRESH_AT", "06:15")
+    assert Settings(_env_file=None, cors_allowed_origins=_VALID_CORS).price_refresh_at == time(
+        6, 15
+    )
+
+
+def test_unknown_refresh_mode_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRICE_REFRESH_MODE", "hourly")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, cors_allowed_origins=_VALID_CORS)

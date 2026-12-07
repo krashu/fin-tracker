@@ -2,8 +2,8 @@
 
 /**
  * Investment CSV upload (PRD §F7). Choose a broker transaction export (e.g. a Zerodha
- * Console tradebook), pick the asset class for the file → POST /imports/investments.
- * Account-less with no review queue, so on success we stay and render a summary inline:
+ * Console tradebook), pick the asset class and the investment account for the file →
+ * POST /imports/investments. No review queue, so on success we stay and render a summary inline:
  * counts plus any PII-safe per-row warnings (line number + reason). A repo-tracked
  * header-alias map means the raw export usually needs no column renaming.
  */
@@ -22,7 +22,9 @@ import {
   type AssetClass,
   type InvestmentCsvImportSummary,
 } from "@/lib/api/client";
+import { getInvestmentAccounts } from "@/lib/api/investment-accounts";
 import { ASSET_CLASS_LABELS } from "@/lib/investments";
+import { PRICE_STATUS_KEY } from "@/lib/queries/prices";
 import { cn } from "@/lib/utils";
 
 // Derived from the one label map (as add-instrument.tsx already does) rather than a
@@ -61,16 +63,34 @@ export function CsvUploadForm() {
     queryFn: listAssetClassCurrencies,
     staleTime: Infinity,
   });
+  const accounts = useQuery({
+    queryKey: ["investment-accounts", { is_active: true }],
+    queryFn: () => getInvestmentAccounts({ is_active: true }),
+  });
   const [file, setFile] = useState<File | null>(null);
   const [xlsNotice, setXlsNotice] = useState(false);
   const [assetClass, setAssetClass] = useState<AssetClass>("indian_equity");
+  // The user's pick; until then (or if it leaves the list) the oldest account, which is
+  // where the server's default put every earlier import. null only with no accounts yet:
+  // the server then creates "Default Portfolio".
+  const [accountId, setAccountId] = useState<number | null>(null);
+  const accountList = accounts.data ?? [];
+  const selectedAccountId = accountList.some((a) => a.id === accountId)
+    ? accountId
+    : accountList.reduce<number | null>(
+        (oldest, a) => (oldest === null || a.id < oldest ? a.id : oldest),
+        null,
+      );
   const [summary, setSummary] = useState<InvestmentCsvImportSummary | null>(
     null,
   );
 
   const mutation = useMutation({
-    mutationFn: (vars: { file: File; asset_class: AssetClass }) =>
-      createInvestmentCsvImport(vars),
+    mutationFn: (vars: {
+      file: File;
+      asset_class: AssetClass;
+      account_id: number | null;
+    }) => createInvestmentCsvImport(vars),
     onSuccess: (s) => {
       setSummary(s);
       // A fresh import writes instruments + investment txns, so the cached
@@ -82,11 +102,15 @@ export function CsvUploadForm() {
           queryKey: ["investment-transactions"],
         });
         queryClient.invalidateQueries({ queryKey: ["instruments"] });
+        // The first import can create the default account the picker lists.
+        queryClient.invalidateQueries({ queryKey: ["investment-accounts"] });
         queryClient.invalidateQueries({ queryKey: ["holdings"] });
         queryClient.invalidateQueries({ queryKey: ["portfolio"] });
         queryClient.invalidateQueries({ queryKey: ["dashboards"] });
         // A sell or same-day buy can change the F11 statement.
         queryClient.invalidateQueries({ queryKey: ["tax"] });
+        // The backend nudges a price run after an import; re-read the status so it is seen.
+        queryClient.invalidateQueries({ queryKey: PRICE_STATUS_KEY });
       }
     },
   });
@@ -94,10 +118,16 @@ export function CsvUploadForm() {
   function handleUpload() {
     if (file == null || xlsNotice) return;
     setSummary(null);
-    mutation.mutate({ file, asset_class: assetClass });
+    mutation.mutate({
+      file,
+      asset_class: assetClass,
+      account_id: selectedAccountId,
+    });
   }
 
-  const canSubmit = file != null && !xlsNotice && !mutation.isPending;
+  // Wait for the account list, or the upload would go to an account the user never saw.
+  const canSubmit =
+    file != null && !xlsNotice && !mutation.isPending && !accounts.isPending;
 
   return (
     <div className="flex max-w-xl flex-col gap-4">
@@ -132,6 +162,29 @@ export function CsvUploadForm() {
           Legacy .xls format is not supported. Please save or export as .xlsx or .csv.
         </p>
       ) : null}
+
+      <Field label="Import into account">
+        <select
+          value={selectedAccountId ?? ""}
+          onChange={(e) =>
+            setAccountId(e.target.value === "" ? null : Number(e.target.value))
+          }
+          className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-[12.5px] text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {accountList.length === 0 ? (
+            <option value="">Default Portfolio (created on import)</option>
+          ) : null}
+          {accountList.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <p className="-mt-2 text-[11.5px] text-muted-foreground">
+        Rows already held in any account are skipped as duplicates, so
+        re-importing a file into a different account will not move them.
+      </p>
 
       <Field label="Asset class for this file">
         <select

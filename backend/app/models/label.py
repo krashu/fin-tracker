@@ -12,8 +12,8 @@ a leading ``#``); the stored ``name`` is the normalized plain word (lowercase, n
 suffices — no partial "active-name" carve-out like ``categories`` needs.
 
 ``uq_labels_id_user`` is the composite-unique target the same-user FK from
-``transaction_labels`` requires (mirrors ``uq_transactions_id_user``; ADR-0002 /
-migration 0005 reasoning). ``id`` alone is the PK; the composite unique is
+``transaction_labels`` requires (mirrors ``uq_transactions_id_user``; ADR-0002
+reasoning). ``id`` alone is the PK; the composite unique is
 Postgres-portability insurance for that composite FK.
 """
 

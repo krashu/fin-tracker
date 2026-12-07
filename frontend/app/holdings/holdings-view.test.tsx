@@ -55,6 +55,9 @@ const mockAllHoldings: HoldingRead[] = [
     price_pnl_inr_paise: 150000,
     fx_pnl_inr_paise: 0,
     nav_staleness_days: 0,
+    price_source: "market",
+    price_as_of: "2026-05-01",
+    pricing_mode: "market",
     supports_price_feed: true,
   },
   {
@@ -75,6 +78,9 @@ const mockAllHoldings: HoldingRead[] = [
     price_pnl_inr_paise: 860000,
     fx_pnl_inr_paise: 270000,
     nav_staleness_days: 1,
+    price_source: "market",
+    price_as_of: "2026-05-01",
+    pricing_mode: "market",
     supports_price_feed: true,
   },
 ];

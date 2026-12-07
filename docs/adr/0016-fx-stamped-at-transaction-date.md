@@ -1,37 +1,40 @@
 # ADR-0016: An investment row's FX rate is stamped at its transaction date and never re-derived
 
 **Status**: Accepted
-**Date**: 2026-11-15 (decided; codifies the convention in force since F7 FX) · **Revised**: 2026-11-16
+**Date**: 2026-11-15 (decided; codifies the convention in force since F7 FX) · **Revised**: 2026-12-06
 **Scope**: PRD §F7 (FX layer) · `app/models/investment_transaction.py` (`fx_rate_to_inr`),
-`app/services/fx_service.py` (`resolve_fx_rate_to_inr`, `rate_on`, `latest_rate`),
+`app/services/fx_service.py` (`resolve_fx_rate_to_inr`, `ensure_fx_rates`, `rate_on`),
 `app/services/investment_import_service.py`, `app/api/v1/investment_transactions.py`,
 `app/services/holdings_service.py`, `app/services/portfolio_service.py`
 **Supersedes / Related**: ADR-0014 (the tax rate, deliberately different), ADR-0015 (lots carry the
-rate), ADR-0001 rules 1b and 5d
+rate), ADR-0001 rules 1b and 5d, ADR-0022 rules 5 and 6 (valuation FX, fetch before stamping)
 
 ## Decision
 
 Every investment transaction stores the INR conversion rate for its own date, stamped by the server when
 the row is written. Historical figures — invested amount, XIRR cash flows, realised cost — convert each
-row at its stamped rate. The only rates looked up at read time are the latest rate for current value,
-and the tax rate of ADR-0014.
+row at its stamped rate. The rates looked up at read time are the `fx_rates` rate of each valuation
+day for current and historical value (ADR-0022 rule 5), and the tax rate of ADR-0014.
 
 ## Rules
 
 1. **The server stamps `fx_rate_to_inr` on create and import** through `resolve_fx_rate_to_inr(currency,
    on=txn.date)`: exactly 1 for INR; otherwise the cached rate on or before that date (carried forward
-   over weekends and holidays). The client never sends a rate. — *Enforced by*: schema validation
+   over weekends and holidays), after `ensure_fx_rates` fetches a stale rate (ADR-0022 rule 6). The
+   client never sends a rate. — *Enforced by*: schema validation
    (`extra="forbid"`) and service · *Locked by*:
    `tests/api/test_investment_transactions.py::test_usd_create_stamps_cached_rate`,
    `::test_fx_rate_field_rejected_by_extra_forbid`
-2. **No cached rate on or before the date means the row is refused**: a 422 for manual entry, a
-   rejected row for CSV import. Never stamp a later rate, today's rate or a default of 1 on a non-INR
+2. **No usable rate for the date means the row is refused**: a 422 for manual entry, a rejected row
+   for CSV import. A rate is not usable when no cached rate is on or before the date, or when the
+   fetch failed and the cached rate is more than 4 days older than the date. Never stamp a later rate, today's rate or a default of 1 on a non-INR
    row. An import keeps no instrument it created only for rejected rows (as ADR-0015 rule 9 does for a
    refused instrument). — *Enforced by*: service · *Locked by*:
    `tests/api/test_investment_transactions.py::test_usd_create_without_cached_rate_422`,
    `::test_reinvestment_usd_without_cached_rate_422`,
    `tests/services/test_investment_import_service.py::test_usd_row_without_rate_rejected_and_batch_not_completed`,
-   `::test_instruments_new_counts_only_instruments_that_kept_a_row`
+   `::test_instruments_new_counts_only_instruments_that_kept_a_row`,
+   `tests/services/test_fx_service.py::test_failed_fetch_with_gap_over_4_days_refuses`
 3. **Historical figures use each row's own stamp.** Invested INR sums each surviving lot at its
    acquisition rate, and XIRR converts each cash flow at its own rate before summing. — *Enforced by*:
    service · *Locked by*:
@@ -41,9 +44,11 @@ and the tax rate of ADR-0014.
    alone. Investment PATCH edits the note only. Changing a date or amount means deleting and
    re-creating the row, which stamps afresh. — *Enforced by*: service and schema validation ·
    *Locked by*: `tests/api/test_investment_transactions.py::test_patch_note_only`
-5. **Current value converts at `latest_rate`**, an undated read (ADR-0001 rule 5d). It is the only
-   read-time rate on the portfolio side. — *Enforced by*: service · *Locked by*:
-   `tests/services/test_holdings_service.py::test_usd_holding_converts_at_historical_and_as_of_rates`
+5. **Value converts at the rate of its valuation day.** `PriceBook` reads `fx_rates` and carries the
+   last rate forward. Before the first rate, it uses the stamped rate of the trade (ADR-0022 rule 5).
+   — *Enforced by*: service · *Locked by*:
+   `tests/services/test_holdings_service.py::test_usd_holding_converts_at_historical_and_as_of_rates`,
+   `tests/services/test_price_book.py::test_fx_from_fx_rates`
 
 ## Out of bounds
 
@@ -92,3 +97,5 @@ rule 4, while a refused row is fixed by refreshing rates and retrying.
 - 2026-11-15 — Written as an Accepted ADR in the gap sweep of the ADR rewrite. The convention was already
   stated in root `AGENTS.md` §Money and in the F7 code; this records its reasons and rules.
 - 2026-11-16 — Rule 2: an import keeps no instrument it created only for rejected rows (A56).
+- 2026-12-06 — The Decision and rules 1, 2 and 5 follow ADR-0022: stamping fetches a stale rate
+  first, and readers convert at the `fx_rates` rate of each day through `PriceBook`.

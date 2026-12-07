@@ -2468,7 +2468,7 @@ def test_delete_transaction_paired_unlinks_partner(
     """DELETE on a paired row nulls the partner's transfer_pair_id atomically.
 
     Pre-flight added in the F4a-1 PR so deleting one half of an F4a auto-link
-    doesn't trip the composite FK from migration 0005. These legs are born as
+    doesn't trip the composite pair FK. These legs are born as
     transfers (no ``pre_link_type``), so the partner stays 'transfer' (ADR-0002
     rule 9); ``test_delete_paired_leg_restores_partner_pre_link_type`` covers a
     linked existing row.

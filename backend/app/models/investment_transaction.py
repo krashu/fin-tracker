@@ -21,7 +21,7 @@ types (8 dp); ``amount_native_paise`` / ``fees_native_paise`` stay integer paise
 like the rest of the app; ``fx_rate_to_inr`` is a scaled ``FxRate`` (6 dp), stamped by
 the server at the transaction date and never defaulted or rewritten (ADR-0016) — exactly
 1 for INR, the cached rate on or before the date otherwise. It has no Python or DB
-default (dropped in 0038), so a writer that forgets to stamp it fails on NOT NULL.
+default, so a writer that forgets to stamp it fails on NOT NULL.
 
 ``pair_id`` is the investment analogue of ``transactions.transfer_pair_id``: it links
 the two legs of ONE economic event. Same DB-level invariants as the spend table — a
@@ -46,10 +46,11 @@ composite FK when the *pointed-at* row is deleted first. The two conforming writ
 deliberately no defensive "null any row pointing at me" query, because the invariant
 holds by construction (one writer, and PATCH is note-only).
 
-Renamed from ``switch_pair_id`` in migration 0026. The FK keeps its historical name
+Renamed from ``switch_pair_id``. The FK keeps its historical name
 ``fk_investment_transactions_switch_pair_same_user`` (ADR-0002 Consequences) — renaming a
-constraint on SQLite needs a full table rebuild, which 0026 exists to avoid. The CHECK was
-renamed to ``ck_investment_transactions_no_self_pair`` in 0038, which rebuilds the table anyway.
+constraint on SQLite needs a full table rebuild, which the column rename was written to avoid.
+The CHECK was renamed to ``ck_investment_transactions_no_self_pair`` later, by a migration that
+rebuilt the table anyway.
 
 ``import_batch_id`` + ``fingerprint`` back the CSV importer (``investment_import_service``,
 PRD §F7). ``import_batch_id`` is a reserved audit-trail FK to the originating
@@ -62,7 +63,7 @@ unlike the spend ``transactions.fingerprint`` (NOT NULL, computed for manual row
 NULLs are distinct under UNIQUE on SQLite *and* Postgres, so the backstop is inert
 for manual rows by design — they aren't the dedup concern.
 
-``occurrence`` (SMALLINT NOT NULL DEFAULT 0, migration 0027) is this table's copy of
+``occurrence`` (SMALLINT NOT NULL DEFAULT 0) is this table's copy of
 ADR-0006 rule 3: the hash carries **identity only**, and multiplicity lives here. Two
 identical same-day lumpsum buys of one fund are genuinely distinct events, so they
 share a fingerprint and differ by occurrence, and import dedup is a per-fingerprint
@@ -110,13 +111,46 @@ InvestmentTxnTypeStr = Literal[
 ]
 
 
+# The single authority for how each transaction type moves units, replacing four
+# hand-mirrored spellings across three modules (A2.7/A4.1). buy/sip/switch_in/bonus
+# add units; sell/switch_out remove them; dividend (cash) and split (deferred
+# rescale) are unit-neutral. Ordered as ``InvestmentTxnTypeStr`` declares its members
+# so the correspondence is eyeball-checkable.
+#
+# A 9th member is caught at CI in two places, which is what makes this one authority
+# rather than a fourth copy: ``test_unit_sign_covers_every_member`` fails if it is
+# missing from this map, and ``test_apply_unit_effect_matches_unit_sign`` fails if it
+# is in the map but has no ``holdings_service._apply`` branch.
+#
+# Lives here, not in ``holdings_service``, so ``market_pricing.book`` can read it without importing
+# the holdings read-model. ``holdings_service`` re-exports it.
+#
+# Read it with ``.get(t, 0)``, never ``[t]``. This partition folds *stored* rows on
+# GET /holdings, /portfolio and /dashboards/overview, and the read-model never
+# crashes on bad data (see ``holdings_service._consume_fifo``) — an unknown value is already
+# unreachable via the ``investment_txn_type`` CHECK, so a KeyError would only trade a
+# logged degrade for a 500. Cash *direction* is a different partition and lives in
+# :func:`app.services.portfolio_service._signed_cashflow` — dividend is +cash with
+# zero units, bonus is zero cash with units. Don't merge them.
+UNIT_SIGN: dict[InvestmentTxnTypeStr, int] = {
+    "buy": 1,
+    "sell": -1,
+    "sip": 1,
+    "dividend": 0,
+    "bonus": 1,
+    "split": 0,
+    "switch_in": 1,
+    "switch_out": -1,
+}
+
+
 class InvestmentTransaction(Base, TimestampMixin):
     __tablename__ = "investment_transactions"
     __table_args__ = (
         # Composite-unique reference target for the same-user self-referential
         # composite FK below. Declared as a unique Index (not UniqueConstraint)
-        # to mirror transactions.uq_transactions_id_user — see that model + the
-        # 0005 migration docstring for the Postgres composite-FK-target rationale.
+        # to mirror transactions.uq_transactions_id_user — see that model for the
+        # Postgres composite-FK-target rationale.
         Index("uq_investment_transactions_id_user", "id", "user_id", unique=True),
         ForeignKeyConstraint(
             ["pair_id", "user_id"],
@@ -178,7 +212,7 @@ class InvestmentTransaction(Base, TimestampMixin):
         # fingerprint), and adding ``occurrence`` does not change that. Scoped by
         # instrument_id to mirror the spend side's
         # uq_transactions_user_account_fingerprint. The NAME is deliberately unchanged
-        # across the 0027 widening — same reasoning as ADR-0006's "do not rename
+        # across the ``occurrence`` widening — same reasoning as ADR-0006's "do not rename
         # uq_transactions_user_account_fingerprint".
         Index(
             "uq_investment_transactions_user_instrument_fingerprint",

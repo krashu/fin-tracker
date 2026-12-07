@@ -1109,10 +1109,15 @@ export async function createImport(args: {
 export async function createInvestmentCsvImport(args: {
   file: File;
   asset_class: AssetClass;
+  /** Investment account to import into; omitted → the server's default account. */
+  account_id?: number | null;
 }): Promise<InvestmentCsvImportSummary> {
   const form = new FormData();
   form.append("file", args.file);
   form.append("asset_class", args.asset_class);
+  if (args.account_id != null) {
+    form.append("account_id", String(args.account_id));
+  }
   const res = await sendWithRefresh("/imports/investments", {
     method: "POST",
     body: form,
@@ -1620,14 +1625,14 @@ export type AccountBalanceRow = {
  * portfolio value (server-computed), where contributing means `bank` and `cash`
  * only: credit cards are excluded (spend channels, not liabilities) and investment
  * accounts are excluded (placeholders — their value is already the portfolio term,
- * so counting both double-counts it). `portfolio_value_paise` skips null-NAV holdings (they
- * count as 0). `income_paise` / `expense_paise` / `net_paise` mirror
+ * so counting both double-counts it). `portfolio_value_paise` covers every holding PriceBook
+ * values, trade-priced ones included. `income_paise` / `expense_paise` / `net_paise` mirror
  * PeriodTotalsResponse for the requested period (`expense_paise` ≤ 0; net = income
  * + expense). Account balances are all-time; only the income/expense/net figures
  * are period-scoped. `period` echoes the requested month or year verbatim.
- * `fx_unavailable_count` is an honesty flag: priced USD holdings left out of the
- * rollup because no FX rate is cached, so net worth never silently shrinks —
- * render it, don't drop it. */
+ * `fx_unavailable_count` is an honesty flag: holdings PriceBook could not value (no price,
+ * or a USD price with no FX rate), left out of the rollup so net worth never silently
+ * shrinks — render it, don't drop it. */
 export type OverviewResponse = {
   period: string;
   net_worth_paise: number;
@@ -1686,6 +1691,14 @@ export type InvestmentTransactionType =
   | "switch_in"
   | "switch_out";
 
+/** How an instrument is priced: `market` follows a feed, `manual` is the user's own
+ * valuation. Mirrors `PricingModeStr` in backend/app/models/instrument.py. */
+export type PricingMode = "market" | "manual";
+
+/** Where a holding's `current_nav` came from (ADR-0022): a stored `market` close, the user's
+ * `manual` valuation, or the last `trade` price. Mirrors `HoldingRead.price_source`. */
+export type PriceSource = "market" | "manual" | "trade";
+
 export type InstrumentRead = {
   id: number;
   symbol: string;
@@ -1697,10 +1710,11 @@ export type InstrumentRead = {
    * and the sole key AMFI NAVAll is matched on — an `indian_mf` without one can never be
    * auto-priced. Read here so a form can show whether it is already set. */
   isin: string | null;
+  /** How the instrument is priced. Mirrors `InstrumentRead.pricing_mode` on the server. */
+  pricing_mode: PricingMode;
   current_nav: string | null; // decimal string, native ccy
-  /** The date `current_nav` is VALID FOR, not when it was written — the auto snapshot's
-   * source NAV date, or the client's `nav_as_of`. Naive UTC midnight for a date-sourced
-   * stamp, so it serializes with no offset suffix. */
+  /** The date `current_nav` is VALID FOR, not when it was written: the client's `nav_as_of`.
+   * Naive UTC midnight for a date-sourced stamp, so it serializes with no offset suffix. */
   nav_updated_at: string | null;
   archived_at: string | null;
 };
@@ -1727,6 +1741,9 @@ export type InstrumentCreate = {
    * server-side to today. Only meaningful alongside a `current_nav`: sending one without,
    * or a date in the future, is a 422. */
   nav_as_of?: string | null;
+  /** Omit to let the server pick: `market` where the class has a price feed, else
+   * `manual`. `market` for a class with no feed is a 422 carrying the reason. */
+  pricing_mode?: PricingMode;
 };
 
 export type InvestmentTransactionRead = {
@@ -1789,8 +1806,8 @@ export type ReinvestmentRead = {
  * instrument's own currency (per-row display); `*_inr_paise` is the home-currency
  * rollup — use it for any cross-holding aggregation (e.g. %Alloc) so INR and USD
  * rows don't get summed 1:1. net_units / avg_cost_native / current_nav are decimal
- * strings. Value + pnl are null when the instrument has no NAV; the INR value/pnl
- * are additionally null for a USD holding with no cached FX rate. */
+ * strings. Value + pnl are null when PriceBook could not value the holding (no price at
+ * all, or a USD price with no USD→INR rate); the native and INR values are null together. */
 export type HoldingRead = {
   instrument_id: number;
   symbol: string;
@@ -1813,8 +1830,16 @@ export type HoldingRead = {
    * a timezone suffix, which `new Date()` would read as local time. Compare against
    * `STALENESS_WARN_DAYS`; never re-derive it. */
   nav_staleness_days: number | null;
+  /** Where `current_nav` came from: `market` close, `manual` valuation or last `trade`
+   * price (a trade-priced holding is valued and inside the totals). null when PriceBook
+   * could not value the holding, in which case the current values are null too. */
+  price_source: PriceSource | null;
+  /** The date `current_nav` is valid for; null when `price_source` is null. */
+  price_as_of: string | null;
+  /** The instrument's own pricing mode. */
+  pricing_mode: PricingMode;
   /** Whether this holding's asset class supports an automated price feed source (AMFI or
-   * Yahoo quote). When false, refresh-navs skips it and the user is the price source. */
+   * Yahoo quote). When false, the price sync skips it and the user is the price source. */
   supports_price_feed: boolean;
 };
 
@@ -1930,7 +1955,7 @@ export function listHoldings(
 
 // --- Portfolio summary (PRD §F8 view 6 / §F9) ---------------------------------
 /** One asset-class slice of the allocation donut. `value_paise` is over
- * NAV-bearing holdings only (null-NAV excluded); the client derives each slice's
+ * valued holdings only (trade-priced included); the client derives each slice's
  * share as value_paise / Σ value_paise. */
 export type AssetClassAllocation = {
   asset_class: AssetClass;
@@ -1939,7 +1964,7 @@ export type AssetClassAllocation = {
 
 /** Per-holding money-weighted return, keyed by instrument_id for a client-side
  * merge into the holdings table. `xirr` is an annualized fraction (0.12 = 12%),
- * null when unsolvable (single cashflow, all-same-sign, or null-NAV). */
+ * null when unsolvable (single cashflow, all-same-sign, or unvalued). */
 export type HoldingXirr = {
   instrument_id: number;
   xirr: number | null;
@@ -1950,10 +1975,11 @@ export type HoldingXirr = {
 };
 
 /** Response of `GET /portfolio/summary` (PRD §F8 view 6). value / invested /
- * unrealized are over NAV-bearing holdings only (null-NAV count ₹0). `xirr` is
- * the portfolio-wide annualized fraction, null when unsolvable.
- * `fx_unavailable_count` tallies holdings that *are* priced but have no cached FX
- * rate — excluded from the totals and the XIRR, so it must be surfaced. */
+ * unrealized are over every holding PriceBook values. `xirr` is the portfolio-wide
+ * annualized fraction, null when unsolvable. `trade_priced_count` tallies holdings valued
+ * at their last trade price, which are inside the totals. `fx_unavailable_count` tallies
+ * holdings PriceBook could not value (no price, or a USD price with no FX rate) — left out
+ * of the totals and the XIRR, so it must be surfaced. */
 export type PortfolioSummaryResponse = {
   current_value_paise: number;
   invested_paise: number;
@@ -1966,7 +1992,7 @@ export type PortfolioSummaryResponse = {
   hpr: number | null;
   duration_days: number | null;
   holdings_count: number;
-  null_nav_count: number;
+  trade_priced_count: number;
   fx_unavailable_count: number;
   allocations: AssetClassAllocation[];
   holding_xirr: HoldingXirr[];
@@ -2009,8 +2035,9 @@ export type BenchmarkUnavailableReason =
  * `is_multi_asset` = portfolio spans classes the single index doesn't; staleness
  * surfaces a lagging portfolio valuation rather than fabricating alpha.
  * `fx_staleness_days` is the FX twin of `nav_staleness_days` (a USD holding priced
- * off a weeks-old rate is computable but worth flagging) and `fx_unavailable_count`
- * counts priced USD holdings excluded outright for want of any cached rate. */
+ * off a weeks-old rate is computable but worth flagging), `trade_priced_count` counts
+ * holdings valued at their last trade price (inside the number) and `fx_unavailable_count`
+ * counts holdings PriceBook could not value, excluded outright. */
 export type PortfolioPerformanceResponse = {
   benchmark_id: number;
   benchmark_name: string;
@@ -2025,7 +2052,7 @@ export type PortfolioPerformanceResponse = {
   benchmark_cache_stale: boolean;
   is_multi_asset: boolean;
   nav_staleness_days: number | null;
-  null_nav_count: number;
+  trade_priced_count: number;
   fx_staleness_days: number | null;
   fx_unavailable_count: number;
   benchmark_unavailable_reason: BenchmarkUnavailableReason | null;
@@ -2038,54 +2065,95 @@ export function getPortfolioPerformance(
   return request<PortfolioPerformanceResponse>(`/portfolio/performance${q}`);
 }
 
-// --- Price refresh (PRD §F7 / §F9) --------------------------------------------
-// Two explicit, cold-triggered backfills behind the UI sync button. Both make
-// sequential external HTTP calls server-side and degrade gracefully — a slow or
-// failed source becomes a counted error, never a 500. The counts ARE consumed:
-// `RefreshPricesButton` reads warnings.length, fetch_errors, mf_updated +
-// equity_updated and benchmarks_refreshed to report what changed. So a count added
-// backend-side needs a renderer here — adding one is not caught by tsc (a field the
-// TS type never declares produces no diagnostic), unlike removing one.
+// --- Price sync status (ADR-0022) -----------------------------------------------
+// The backend scheduler owns price refreshes (boot catch-up, a daily slot, nudges after
+// saves); these two routes let the UI watch it and ask for a manual run. Every instant
+// below is naive UTC with no `Z` — parse with `parseUtcInstant` (lib/dates.ts).
 
-/** Response of `POST /instruments/refresh-navs` — refreshes the user's holdings'
- * NAVs (AMFI for MFs, Yahoo for equities). `catalogue_staleness_days` is the oldest
- * valuation across every ACTIVE PRICED INSTRUMENT — exited positions included, so it is
- * NOT `PortfolioPerformanceResponse.nav_staleness_days` (the held set) and the two can
- * differ by hundreds of days for one user. Treat it as catalogue hygiene, not a user
- * warning. `warnings` are PII-safe: instrument ids plus public
- * reference data (AMFI scheme names / ISINs, Yahoo tickers) — never a merchant, amount,
- * account number or card last-4. Renderable verbatim. */
-export type NavRefreshSummary = {
-  mf_updated: number;
-  equity_updated: number;
-  unmatched: number;
-  fetch_errors: number;
-  stale_skipped: number;
-  skipped: number;
-  null_nav_count: number;
-  catalogue_staleness_days: number | null;
-  warnings: string[];
+export type PriceRefreshMode = "auto" | "manual" | "off";
+export type PriceRunTrigger = "boot" | "slot" | "manual" | "nudge" | "follow_up";
+export type PriceRunOutcome = "ok" | "partial" | "stopped" | "failed";
+export type PriceErrorCategory =
+  | "not_found"
+  | "rate_limited"
+  | "network"
+  | "tls"
+  | "upstream";
+
+export type PriceRun = {
+  trigger: PriceRunTrigger;
+  started_at: string;
+  /** Null while the run is still going. */
+  finished_at: string | null;
+  outcome: PriceRunOutcome | null;
+  keys_due: number;
+  keys_fetched: number;
+  rows_written: number;
+  error_categories: PriceErrorCategory[];
 };
 
-/** Response of `POST /benchmarks/refresh` — backfills the benchmark NAV cache
- * from mfapi (idempotent; a same-day re-run inserts 0). */
-export type BenchmarkRefreshSummary = {
-  benchmarks_refreshed: number;
-  navs_inserted: number;
-  fetch_errors: number;
-  warnings: string[];
+export type PriceInstrumentStatus = {
+  instrument_id: number;
+  symbol: string;
+  pricing_mode: PricingMode;
+  price_key: string | null;
+  as_of: string | null;
+  error_category: PriceErrorCategory | null;
+  dead: boolean;
+  scheme_code: string | null;
+  /** A split the price feed reports that no bonus row records yet. */
+  unmatched_split: { date: string; ratio: number } | null;
 };
 
-export function refreshInstrumentNavs(): Promise<NavRefreshSummary> {
-  return request<NavRefreshSummary>("/instruments/refresh-navs", {
-    method: "POST",
-  });
+/** Response of `GET /prices/status`. `next_slot_at` is non-null only in auto mode;
+ * `refresh_available_at` only during the 10-minute manual-refresh cooldown. In mode
+ * `off`, `running` is false and both instants are null. */
+export type PriceStatus = {
+  mode: PriceRefreshMode;
+  running: boolean;
+  next_slot_at: string | null;
+  refresh_available_at: string | null;
+  last_run: PriceRun | null;
+  instruments: PriceInstrumentStatus[];
+};
+
+export function getPriceStatus(): Promise<PriceStatus> {
+  return request<PriceStatus>("/prices/status");
 }
 
-export function refreshBenchmarks(): Promise<BenchmarkRefreshSummary> {
-  return request<BenchmarkRefreshSummary>("/benchmarks/refresh", {
-    method: "POST",
-  });
+/** A 429 from `POST /prices/refresh`. `retryAfterSeconds` is the `Retry-After` header in
+ * whole seconds, or null when the header is absent or unreadable. Cross-origin (the
+ * default: :3000 calling :8000) the server does not expose that header, so a browser
+ * reads null here and the real wait comes from `PriceStatus.refresh_available_at`. */
+export class PriceRefreshCooldownError extends ApiError {
+  constructor(
+    detail: string,
+    readonly retryAfterSeconds: number | null,
+    body?: unknown,
+  ) {
+    super(429, detail, body);
+    this.name = "PriceRefreshCooldownError";
+  }
+}
+
+/** Ask the scheduler for a run now. Resolves on 202 (queued; watch `getPriceStatus`).
+ * Rejects with an `ApiError` of status 409 when refresh is off, and with a
+ * `PriceRefreshCooldownError` (status 429) when one was requested recently. Goes through
+ * `sendWithRefresh` rather than `request()` to read the 429's `Retry-After` header where a
+ * browser can see it (same-origin); otherwise the caller falls back on `refresh_available_at`. */
+export async function refreshPrices(): Promise<void> {
+  const res = await sendWithRefresh("/prices/refresh", { method: "POST" });
+  if (res.ok) return;
+  const err = await toApiError(res);
+  if (res.status === 429) {
+    const seconds = Number.parseInt(res.headers.get("Retry-After") ?? "", 10);
+    throw new PriceRefreshCooldownError(
+      err.detail,
+      Number.isFinite(seconds) && seconds >= 0 ? seconds : null,
+      err.body,
+    );
+  }
+  throw err;
 }
 
 /** One drill row under a parent in the category trend (PRD §F8 view 6).

@@ -5,8 +5,9 @@
   ``date_from`` / ``date_to``. Ordering ``(date DESC, id DESC)``.
 * ``POST /api/v1/investment-transactions`` — manual entry. Pre-flights the
   instrument (same user, non-archived), server-stamps ``fx_rate_to_inr`` from the
-  cached FX rate for the instrument's currency (INR → 1, USD → ``rate_on(date)``;
-  422 if no USD rate is cached on/before the date), and persists the row.
+  FX rate for the instrument's currency (INR → 1; USD → fetch any missing ``fx_rates``
+  dates up to the date, then the newest rate on/before it; 422 if there is none, or the
+  fetch failed and that rate is over 4 days old, ADR-0022 rule 6), and persists the row.
   ``pair_id`` is server-managed and never set here.
 * ``POST /api/v1/investment-transactions/reinvestment`` — records an Indian MF IDCW
   dividend **reinvestment** as one atomic ``dividend`` + ``buy`` pair linked by
@@ -32,7 +33,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
-from app.api.deps import CurrentUserId, SessionDep
+from app.api.deps import CurrentUserId, FxFetcherDep, PriceSchedulerDep, SessionDep
 from app.models import (
     Category,
     Instrument,
@@ -54,10 +55,10 @@ from app.services.category_service import (
     get_or_create_fallback_category,
     get_or_create_investment_transfer_category,
 )
-from app.services.fx_service import resolve_fx_rate_to_inr
+from app.services.fx_service import ensure_fx_rates, resolve_fx_rate_to_inr
 from app.services.holdings_service import OversellError, rebuild_realised_lots
 from app.services.investment_account_service import get_or_create_default_investment_account
-from app.services.portfolio_analytics_service import invalidate_portfolio_snapshots
+from app.services.portfolio_analytics_service import invalidate_portfolio_cache
 
 router = APIRouter(prefix="/investment-transactions", tags=["investment-transactions"])
 
@@ -127,6 +128,7 @@ def _resolve_instrument_and_fx(
     user_id: UUID,
     instrument_id: int,
     on: date_t,
+    fx_fetcher: FxFetcherDep,
 ) -> tuple[Instrument, Decimal]:
     """Shared write-path pre-flight: instrument ownership + the FX stamp.
 
@@ -149,14 +151,20 @@ def _resolve_instrument_and_fx(
             detail="instrument not found or archived",
         )
 
-    # Server-stamp the FX rate from the instrument's currency: INR → 1 (no fx_rates touch),
-    # USD → the historical rate_on(date). A USD instrument with no cached rate at-or-before the
-    # date → 422 (seed via POST /fx/refresh) rather than mis-stamp 1.
-    fx_rate = resolve_fx_rate_to_inr(session, currency=instrument.currency, on=on)
+    # Server-stamp the FX rate from the instrument's currency: INR → 1 (no fetch, no fx_rates
+    # touch). USD → first fetch any missing fx_rates dates up to ``on``, then the newest rate
+    # on or before it. No rate, or a failed fetch with the newest rate over 4 days older than
+    # ``on`` (ADR-0022 rule 6) → 422 rather than stamp a stale rate that is never rewritten.
+    fetch_failed = False
+    if instrument.currency != "INR":
+        fetch_failed = not ensure_fx_rates(session, dates=[on], fetcher=fx_fetcher)
+    fx_rate = resolve_fx_rate_to_inr(
+        session, currency=instrument.currency, on=on, fetch_failed=fetch_failed
+    )
     if fx_rate is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="no USD/INR rate cached on/before the transaction date — run POST /fx/refresh",
+            detail=f"FX for {on.isoformat()} isn't available yet; check the network or the proxy",
         )
     return instrument, fx_rate
 
@@ -180,10 +188,16 @@ def _link_spend_transaction(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="linked spend transaction not found",
         )
-    if spend_txn.amount_paise >= 0:
+    # `transaction_type == "spend"` excludes a negative income (a reversal, ADR-0009); a
+    # pending import row is not on the board yet, so it can't be recategorised or linked.
+    if (
+        spend_txn.transaction_type != "spend"
+        or spend_txn.amount_paise >= 0
+        or spend_txn.confirmed_at is None
+    ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="linked spend transaction must be an outgoing debit",
+            detail="linked spend transaction must be a confirmed outgoing debit",
         )
     if inv_txn_type not in ("buy", "sip"):
         raise HTTPException(
@@ -201,8 +215,13 @@ def _unlink_spend_transaction(
     user_id: UUID,
     inv_txn: InvestmentTransaction,
 ) -> None:
-    """Clear spend link on inv_txn and revert spend transaction category to Other if no
-    remaining links."""
+    """Clear spend link on inv_txn and, if no links remain, take the spend out of
+    Investments & Savings: back to its auto-tagged category when that is still live, else Other.
+
+    The link overwrites ``category_id`` without saving the old value (``pre_link_category_id``
+    is only legal on a transfer-paired row), so a manual recategorise made before linking is
+    not recoverable; ``auto_category_id`` (the importer's tag-map suggestion) is.
+    """
     old_spend_id = inv_txn.linked_spend_txn_id
     if old_spend_id is None:
         return
@@ -234,10 +253,50 @@ def _unlink_spend_transaction(
                 and category_roles(session, categories=[spend_cat], user_id=user_id)[spend_cat.id]
                 == "investment_transfer"
             ):
-                fallback_cat = get_or_create_fallback_category(
-                    session, user_id=user_id, kind="spend"
+                spend_txn.category_id = _restorable_category_id(
+                    session, user_id=user_id, spend_txn=spend_txn
                 )
-                spend_txn.category_id = fallback_cat.id
+
+
+def _restorable_category_id(session: SessionDep, *, user_id: UUID, spend_txn: Transaction) -> int:
+    """The auto-tagged category if it is live and not itself an investment transfer, else Other."""
+    if spend_txn.auto_category_id is not None:
+        auto_cat = session.scalar(
+            select(Category).where(
+                Category.id == spend_txn.auto_category_id,
+                Category.user_id == user_id,
+                Category.kind == "spend",
+                Category.archived_at.is_(None),
+            )
+        )
+        if (
+            auto_cat is not None
+            and category_roles(session, categories=[auto_cat], user_id=user_id)[auto_cat.id]
+            != "investment_transfer"
+        ):
+            return auto_cat.id
+    return get_or_create_fallback_category(session, user_id=user_id, kind="spend").id
+
+
+def _relink_spend_transaction(
+    session: SessionDep,
+    *,
+    user_id: UUID,
+    inv_txn: InvestmentTransaction,
+    target_spend_id: int,
+) -> None:
+    """Point inv_txn at target_spend_id; the spend it used to link to is released first, so it
+    doesn't stay in Investments & Savings with nothing linked to it."""
+    previous_spend_id = inv_txn.linked_spend_txn_id
+    new_spend_id = _link_spend_transaction(
+        session,
+        user_id=user_id,
+        spend_id=target_spend_id,
+        inv_txn_type=inv_txn.transaction_type,
+    )
+    if previous_spend_id is not None and previous_spend_id != new_spend_id:
+        _unlink_spend_transaction(session, user_id=user_id, inv_txn=inv_txn)
+    inv_txn.linked_spend_txn_id = new_spend_id
 
 
 @router.post("", response_model=InvestmentTransactionRead, status_code=status.HTTP_201_CREATED)
@@ -245,9 +304,15 @@ def create_investment_transaction(
     payload: InvestmentTransactionCreate,
     session: SessionDep,
     user_id: CurrentUserId,
+    fx_fetcher: FxFetcherDep,
+    scheduler: PriceSchedulerDep,
 ) -> InvestmentTransaction:
     _, fx_rate = _resolve_instrument_and_fx(
-        session, user_id=user_id, instrument_id=payload.instrument_id, on=payload.date
+        session,
+        user_id=user_id,
+        instrument_id=payload.instrument_id,
+        on=payload.date,
+        fx_fetcher=fx_fetcher,
     )
     target_account_id = _resolve_account_id(session, user_id=user_id, account_id=payload.account_id)
 
@@ -287,8 +352,10 @@ def create_investment_transaction(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="sell/switch_out exceeds available units for this instrument",
         ) from None
-    invalidate_portfolio_snapshots(session, user_id=user_id, from_date=payload.date)
+    invalidate_portfolio_cache(user_id)
     session.commit()
+    if scheduler is not None:  # a new instrument may need its price history (ADR-0022 rule 14)
+        scheduler.request("nudge")
     session.refresh(txn)
     return txn
 
@@ -302,6 +369,8 @@ def create_reinvestment(
     payload: ReinvestmentCreate,
     session: SessionDep,
     user_id: CurrentUserId,
+    fx_fetcher: FxFetcherDep,
+    scheduler: PriceSchedulerDep,
 ) -> dict[str, InvestmentTransaction]:
     """Record an IDCW dividend-reinvestment as a linked ``dividend`` + ``buy`` pair.
 
@@ -320,7 +389,11 @@ def create_reinvestment(
     why the ``buy`` leg has to be a real row.
     """
     _, fx_rate = _resolve_instrument_and_fx(
-        session, user_id=user_id, instrument_id=payload.instrument_id, on=payload.date
+        session,
+        user_id=user_id,
+        instrument_id=payload.instrument_id,
+        on=payload.date,
+        fx_fetcher=fx_fetcher,
     )
     target_account_id = _resolve_account_id(session, user_id=user_id, account_id=payload.account_id)
 
@@ -368,8 +441,10 @@ def create_reinvestment(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="sell/switch_out exceeds available units for this instrument",
         ) from None
-    invalidate_portfolio_snapshots(session, user_id=user_id, from_date=payload.date)
+    invalidate_portfolio_cache(user_id)
     session.commit()
+    if scheduler is not None:
+        scheduler.request("nudge")
     session.refresh(dividend)
     session.refresh(buy)
     return {"dividend": dividend, "buy": buy}
@@ -401,19 +476,15 @@ def update_investment_transaction(
     if "linked_spend_txn_id" in updates:
         target_spend_id = updates.pop("linked_spend_txn_id")
         if target_spend_id is not None:
-            _link_spend_transaction(
-                session,
-                user_id=user_id,
-                spend_id=target_spend_id,
-                inv_txn_type=txn.transaction_type,
+            _relink_spend_transaction(
+                session, user_id=user_id, inv_txn=txn, target_spend_id=target_spend_id
             )
-            txn.linked_spend_txn_id = target_spend_id
         else:
             _unlink_spend_transaction(session, user_id=user_id, inv_txn=txn)
 
     for field, value in updates.items():
         setattr(txn, field, value)
-    invalidate_portfolio_snapshots(session, user_id=user_id, from_date=txn.date)
+    invalidate_portfolio_cache(user_id)
     session.commit()
     session.refresh(txn)
     return txn
@@ -438,13 +509,9 @@ def link_investment_transaction(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="investment transaction not found",
         )
-    linked_id = _link_spend_transaction(
-        session,
-        user_id=user_id,
-        spend_id=payload.spend_transaction_id,
-        inv_txn_type=txn.transaction_type,
+    _relink_spend_transaction(
+        session, user_id=user_id, inv_txn=txn, target_spend_id=payload.spend_transaction_id
     )
-    txn.linked_spend_txn_id = linked_id
     session.commit()
     session.refresh(txn)
     return txn
@@ -511,7 +578,6 @@ def delete_investment_transaction(
             partner.pair_id = None
 
     instrument_id = txn.instrument_id
-    txn_date = txn.date
     session.delete(txn)
     # The rebuild flushes first, so the partner UPDATE and this DELETE go out (and the DB
     # cascade clears this row's realised lots) before the replay. Deleting an acquisition
@@ -527,6 +593,6 @@ def delete_investment_transaction(
                 "without enough units at its date"
             ),
         ) from None
-    invalidate_portfolio_snapshots(session, user_id=user_id, from_date=txn_date)
+    invalidate_portfolio_cache(user_id)
     session.commit()
     return None

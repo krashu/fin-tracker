@@ -133,8 +133,8 @@ class TransactionCreate(BaseModel):
     merchant). It's stripped of leading/trailing whitespace; pure whitespace
     (``"   "``) and ``""`` both resolve to ``None`` so a blank input persists
     SQL ``NULL``, not ``""``. The 256 cap is the API's own: the
-    ``merchant_raw`` and ``merchant_normalized`` columns are ``String(512)``
-    (migration 0020), and normalizing can lengthen text, so a merchant that
+    ``merchant_raw`` and ``merchant_normalized`` columns are ``String(512)``,
+    and normalizing can lengthen text, so a merchant that
     normalizes past 512 is refused too (ADR-0006 rule 3b).
 
     No-merchant collision: two no-merchant rows with the same

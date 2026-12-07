@@ -113,13 +113,10 @@ export function Overview() {
   );
 
   const holdings = holdingsQuery.data?.holdings ?? [];
-  const nullNav = holdings.filter(
-    (h) => h.current_value_native_paise == null,
-  ).length;
-  const fxUnavailable = holdings.filter(
-    (h) =>
-      h.current_value_native_paise != null && h.current_value_inr_paise == null,
-  ).length;
+  // Trade-priced holdings are valued and inside the portfolio total; only a holding with
+  // no price source at all (no price, or no FX rate) is left out of it.
+  const tradePriced = holdings.filter((h) => h.price_source === "trade").length;
+  const unvalued = holdings.filter((h) => h.price_source == null).length;
 
   if (overviewQuery.status === "error") {
     return (
@@ -168,12 +165,10 @@ export function Overview() {
             <PortfolioCard
               valuePaise={data?.portfolio_value_paise ?? 0}
               count={
-                holdingsQuery.isSuccess
-                  ? holdings.length - nullNav - fxUnavailable
-                  : null
+                holdingsQuery.isSuccess ? holdings.length - unvalued : null
               }
-              nullNav={nullNav}
-              fxUnavailable={fxUnavailable}
+              tradePriced={tradePriced}
+              unvalued={unvalued}
               ready={data !== undefined}
             />
           </div>
@@ -327,14 +322,14 @@ function AccountRow({ account }: { account: AccountBalanceRow }) {
 function PortfolioCard({
   valuePaise,
   count,
-  nullNav,
-  fxUnavailable,
+  tradePriced,
+  unvalued,
   ready,
 }: {
   valuePaise: number;
   count: number | null;
-  nullNav: number;
-  fxUnavailable: number;
+  tradePriced: number;
+  unvalued: number;
   ready: boolean;
 }) {
   return (
@@ -360,8 +355,8 @@ function PortfolioCard({
           {count !== null
             ? `${count} holding${count === 1 ? "" : "s"}`
             : "Current value"}
-          {nullNav > 0 ? ` · ${nullNav} unpriced (₹0)` : ""}
-          {fxUnavailable > 0 ? ` · ${fxUnavailable} excluded (no FX rate)` : ""}
+          {tradePriced > 0 ? ` · ${tradePriced} at last trade price` : ""}
+          {unvalued > 0 ? ` · ${unvalued} unpriced (left out)` : ""}
         </p>
         <Link
           href="/portfolio"

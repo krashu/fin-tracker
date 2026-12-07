@@ -19,7 +19,7 @@ ADR-0001 rule 5 and its gate — ``ty`` cannot tell aware from naive (both are `
    ``confirmed_at`` / ``archived_at``, and installed on the route sessions of every API test.
 4. **The business date (rule 5c).** ``clock.today()`` is the IST date; instants stay UTC.
 
-(The ``.date()`` calls in ``nav_snapshot_service`` / ``performance_service`` are *not*
+(The ``.date()`` calls in ``performance_service`` are *not*
 what these tests protect: they are mandatory ``datetime`` → ``date`` conversions —
 ``as_of`` is a ``date`` — so deleting one is an immediate ``TypeError``, not a silent
 regression. They need no net.)
@@ -109,7 +109,7 @@ def test_aware_datetime_reads_back_naive_across_a_session_boundary(
     else:  # pragma: no cover - only reachable if SQLAlchemy starts returning aware
         raise AssertionError(
             "naive/aware comparison unexpectedly succeeded — if the driver now "
-            "returns aware datetimes, the .date() funnels in nav_snapshot_service "
+            "returns aware datetimes, the .date() funnels in performance_service "
             "can be revisited"
         )
 

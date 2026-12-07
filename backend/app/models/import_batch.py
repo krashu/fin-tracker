@@ -17,7 +17,7 @@ investment importer reuses ``failed`` for a batch left with FX-unavailable
 rows (some rows couldn't be stamped — re-upload after ``POST /fx/refresh``
 reprocesses); ``imported_count`` still records how many landed.
 
-**Balance reconciliation (PRD §F1/§F4a, migration 0030).** Five columns
+**Balance reconciliation (PRD §F1/§F4a).** Five columns
 carry the statement's own summary block plus the computed verdict:
 
 * ``statement_opening_balance_paise`` / ``statement_closing_balance_paise`` —
@@ -113,7 +113,7 @@ class ImportBatch(Base, TimestampMixin):
         server_default="pending",
     )
 
-    # Balance reconciliation (migration 0030) — see the module docstring for
+    # Balance reconciliation — see the module docstring for
     # what each column means and its NULL semantics.
     statement_opening_balance_paise: Mapped[int | None] = mapped_column(BigInteger(), nullable=True)
     statement_closing_balance_paise: Mapped[int | None] = mapped_column(BigInteger(), nullable=True)

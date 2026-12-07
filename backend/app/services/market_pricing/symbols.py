@@ -16,6 +16,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from app.models.instrument import class_has_feed
+
+if TYPE_CHECKING:
+    from app.models.instrument import Instrument
 
 _ISIN = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
 _US_EXCHANGES = {"NASDAQ", "NYSE", "NYSEARCA", "AMEX", "BATS", "ARCA"}
@@ -83,3 +89,46 @@ def resolve_price_key(price_key: str) -> ResolvedKey:
         currency = "INR" if ticker in {"^NSEI", "^BSESN", "^NSEBANK", "^CRSLDX"} else "USD"
         return ResolvedKey(f"INDEX:{ticker[1:]}", "index", "yahoo", ticker, currency)
     raise UnsupportedPriceKey(f"{price_key!r}: unknown exchange prefix {prefix!r}")
+
+
+def price_key_for(inst: Instrument) -> str | None:
+    """The price key ``inst`` is stored and read under, or ``None`` when no feed exists.
+
+    The only map from an instrument to its key (ADR-0022 rule 2); every key it returns is one
+    :func:`resolve_price_key` accepts, priced in the instrument's own currency. A mutual fund
+    uses its ISIN (the ``isin`` column, else an ``INF`` code typed into ``symbol``), else
+    ``AMFI:<scheme code>``. Shares and gold ETFs on NSE/BSE use ``EXCHANGE:SYMBOL``, including
+    an ETF that carries an ``INF`` ISIN. A US class uses ``EXCHANGE:SYMBOL`` on NASDAQ or NYSE
+    and ``YAHOO:<ticker>``, the ticker verbatim, on any other exchange. An asset class not
+    listed here has no key, and neither has an instrument whose currency differs from the key's
+    (a USD ``gold`` row on NSE would be valued at the INR price), or whose key no provider
+    accepts.
+    """
+    if not class_has_feed(inst.asset_class, inst.exchange):
+        return None
+    symbol = inst.symbol.strip().upper()
+    key: str | None
+    if inst.asset_class == "indian_mf":
+        for candidate in ((inst.isin or "").strip().upper(), symbol):
+            if is_isin(candidate) and candidate.startswith("INF"):
+                key = candidate
+                break
+        else:
+            key = f"AMFI:{inst.amfi_code}" if inst.amfi_code else None
+    elif inst.asset_class in ("indian_equity", "gold"):
+        key = f"{inst.exchange}:{symbol}"
+    elif inst.asset_class in ("us_equity", "us_etf"):
+        key = (
+            f"{inst.exchange}:{symbol}"
+            if inst.exchange in ("NASDAQ", "NYSE")
+            else f"YAHOO:{symbol}"
+        )
+    else:
+        return None
+    if key is None:
+        return None
+    try:
+        resolved = resolve_price_key(key)
+    except UnsupportedPriceKey:  # e.g. a symbol that pushes the key past 64 characters
+        return None
+    return key if resolved.currency == inst.currency else None

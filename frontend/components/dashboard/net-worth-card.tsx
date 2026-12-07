@@ -396,8 +396,8 @@ export function NetWorthCard({
 
       {overview && overview.fx_unavailable_count > 0 ? (
         <p className="mt-1.5 text-[11px] text-amber-600 dark:text-amber-400">
-          ⚠ Excludes {overview.fx_unavailable_count} USD holding
-          {overview.fx_unavailable_count === 1 ? "" : "s"} — no USD→INR rate is cached.
+          ⚠ Excludes {overview.fx_unavailable_count} holding
+          {overview.fx_unavailable_count === 1 ? "" : "s"} with no price.
         </p>
       ) : null}
     </div>

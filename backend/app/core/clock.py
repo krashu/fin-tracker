@@ -1,6 +1,6 @@
 """One answer to "what time is it" (ADR-0001 rules 5b and 5c).
 
-Three functions, and the rule for which one to call:
+Three clock functions, and the rule for which one to call:
 
 * :func:`naive_utcnow` — the current instant as naive UTC. **The only thing written to a
   ``DateTime`` column**, and the only shape Python compares against one (SQLite hands every
@@ -16,6 +16,9 @@ Three functions, and the rule for which one to call:
   column: a JWT claim, a filename, a JSON string.
 * :func:`today` — the IST business date (:data:`BUSINESS_TZ`). Instants stay UTC; only the
   calendar is Indian.
+
+:func:`as_valuation_stamp` reads no clock: it encodes a valuation date for
+``instruments.nav_updated_at``.
 
 ``naive_utcnow`` and ``today`` both delegate to ``utcnow`` deliberately: patching
 ``clock.utcnow`` in a test moves the JWT clock, the session clock and the business date
@@ -77,3 +80,13 @@ def naive_utcnow() -> datetime:
     to :func:`utcnow` so one patch moves both clocks.
     """
     return utcnow().replace(tzinfo=None)
+
+
+def as_valuation_stamp(valuation_date: date) -> datetime:
+    """Encode a valuation *date* as the ``instruments.nav_updated_at`` value.
+
+    Naive-UTC midnight (ADR-0001 rule 5). One function rather than scattered literals so
+    every writer of this column (the instrument routes, the demo seed) and the analytics
+    that read it back agree on the encoding.
+    """
+    return datetime(valuation_date.year, valuation_date.month, valuation_date.day)

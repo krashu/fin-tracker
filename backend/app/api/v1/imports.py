@@ -76,7 +76,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
 from typing import Annotated, Literal, cast, get_args
 from uuid import UUID
 
@@ -84,7 +83,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import CurrentUserId, NonGuestUserId, SessionDep
+from app.api.deps import (
+    CurrentUserId,
+    FxFetcherDep,
+    NonGuestUserId,
+    PriceSchedulerDep,
+    SessionDep,
+)
 from app.api.uploads import read_upload
 from app.core import clock
 from app.core.log_config import get_logger
@@ -114,6 +119,7 @@ from app.schemas import (
 from app.schemas.transactions import ConfidenceStr
 from app.services.category_service import (
     CASHBACK_CATEGORY_NAME,
+    FEES_CATEGORY_NAME,
     default_category_id,
     fallback_category_id,
 )
@@ -124,11 +130,15 @@ from app.services.import_service import (
     StatementMerchantTooLongError,
     import_statement,
     is_cashback_credit,
+    is_fee_charge,
 )
-from app.services.investment_import_service import import_investment_csv
+from app.services.investment_import_service import (
+    InvestmentAccountNotFoundError,
+    import_investment_csv,
+)
 from app.services.merchant_alias import load_alias_resolver
 from app.services.merchant_labels import LABEL_PREFILL_MIN, learn_merchant_memory
-from app.services.portfolio_analytics_service import invalidate_portfolio_snapshots
+from app.services.portfolio_analytics_service import invalidate_portfolio_cache
 from app.services.reconciliation_service import (
     auto_link_cc_bill,
     card_bill_transfer_gate,
@@ -191,6 +201,10 @@ _INVESTMENT_CSV_UPLOAD_BODY = {
                 "required": ["asset_class", "file"],
                 "properties": {
                     "asset_class": {"type": "string"},
+                    "account_id": {
+                        "type": "integer",
+                        "description": "Investment account to import into (default if omitted)",
+                    },
                     "file": {
                         "type": "string",
                         "format": "binary",
@@ -226,14 +240,17 @@ async def read_statement_upload(request: Request) -> StatementUpload:
 @dataclass(frozen=True, slots=True)
 class InvestmentCsvUpload:
     asset_class: str
+    account_id: int | None
     file_bytes: bytes = field(repr=False)
 
 
 async def read_investment_csv_upload(request: Request) -> InvestmentCsvUpload:
     fields, file_bytes = await read_upload(
-        request, InvestmentCsvUploadForm, max_bytes=MAX_UPLOAD_BYTES, max_fields=1
+        request, InvestmentCsvUploadForm, max_bytes=MAX_UPLOAD_BYTES, max_fields=2
     )
-    return InvestmentCsvUpload(asset_class=fields.asset_class, file_bytes=file_bytes)
+    return InvestmentCsvUpload(
+        asset_class=fields.asset_class, account_id=fields.account_id, file_bytes=file_bytes
+    )
 
 
 # Allowed asset-class form values for the CSV importer (validated here, not via a
@@ -315,14 +332,18 @@ def create_import(
 def create_investment_csv_import(
     session: SessionDep,
     user_id: NonGuestUserId,
+    fx_fetcher: FxFetcherDep,
+    scheduler: PriceSchedulerDep,
     # ``asset_class`` is applied to rows without an asset_class column (e.g. a single-asset
     # Zerodha tradebook — the user picks the class once). Validated against the model
     # Literal below; a bad value → 422 without echoing the input.
     upload: Annotated[InvestmentCsvUpload, Depends(read_investment_csv_upload)],
 ) -> InvestmentCsvImportSummary:
-    """Import a canonical investment-transaction CSV (PRD §F7). Account-less.
+    """Import a canonical investment-transaction CSV (PRD §F7) into an investment account.
 
-    Commits directly (no review queue — investments have no categories). The summary
+    ``account_id`` picks the account (per-account FIFO, ADR-0019); omitted → the default
+    account. Dedup stays user-wide: re-importing rows already held, into any account, skips
+    them. Commits directly (no review queue — investments have no categories). The summary
     carries counts + PII-safe per-row warnings. Generic error detail strings (no PII /
     input echo), same as ``POST /imports``.
     """
@@ -337,7 +358,14 @@ def create_investment_csv_import(
             file_bytes=upload.file_bytes,
             default_asset_class=cast("AssetClassStr", upload.asset_class),
             session=session,
+            account_id=upload.account_id,
+            fx_fetcher=fx_fetcher,
         )
+    except InvestmentAccountNotFoundError as e:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="investment account not found or inactive",
+        ) from e
     except UnsupportedFileFormatError as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -349,8 +377,10 @@ def create_investment_csv_import(
             detail="could not parse investment CSV",
         ) from e
     if result.txns_imported > 0:
-        invalidate_portfolio_snapshots(session, user_id=user_id, from_date=date.min)
+        invalidate_portfolio_cache(user_id)
     session.commit()
+    if result.txns_imported > 0 and scheduler is not None:  # ADR-0022 rule 14
+        scheduler.request("nudge")
     return InvestmentCsvImportSummary.model_validate(result)
 
 
@@ -621,6 +651,9 @@ def commit_import_batch(
       still in the spend ``"Cashback"`` ``import_statement`` pre-filled it into
       (ADR-0013 rule 2) keeps that category and counts as **defaulted**: a
       keyword guess, not a merchant→category decision (ADR-0004 rule 5).
+    * A ``spend`` row naming a demat AMC or DP charge (``is_fee_charge``) that is still in
+      the "Bank & Card Fees" ``import_statement`` pre-filled it into (ADR-0011 rule 14)
+      counts as **defaulted** the same way.
 
     Defaulted ids are tracked so pass 3 skips *category* learning them (a
     fallback isn't a merchant→category decision worth teaching F3, ADR-0004
@@ -717,6 +750,18 @@ def commit_import_batch(
         if cashback_row_ids
         else None
     )
+    # Spend rows naming a demat AMC or DP charge, and the "Bank & Card Fees" import_statement
+    # pre-filled them into (ADR-0011 rule 14), looked up only if there is such a row.
+    fee_row_ids = {
+        r.id
+        for r in rows
+        if r.transaction_type == "spend" and is_fee_charge(r.merchant_normalized or "")
+    }
+    fees_id = (
+        default_category_id(session, user_id=user_id, name=FEES_CATEGORY_NAME, kind="spend")
+        if fee_row_ids
+        else None
+    )
 
     # Active (non-archived) category ids among the rows' current categories. A
     # spend row whose category was archived mid-review is then treated
@@ -749,7 +794,7 @@ def commit_import_batch(
         | {r.id for r in fetched if r.confirmed_at is not None}
         | (commit_ids & discard_ids)
     )
-    # Rows the server defaulted ("Other", or the Cashback prefill) — excluded from
+    # Rows the server defaulted ("Other", or the Cashback or fee prefill) — excluded from
     # pass-3 learning below, since a default isn't a merchant→category decision.
     defaulted_ids: set[int] = set()
     commits_as_transfer = card_bill_transfer_gate(session, user_id=user_id, batch=batch)
@@ -778,6 +823,10 @@ def commit_import_batch(
             # Still in the keyword prefill import_statement gave it: a server
             # default, not a merchant decision, so it does not teach (ADR-0004
             # rule 5). A user who moved it elsewhere made a real choice.
+            defaulted_ids.add(r.id)
+        elif r.id in fee_row_ids and r.category_id == fees_id:
+            # The same for a fee still in its keyword prefill: teaching it would key the
+            # broker the narration names (``zerodha``) to fees.
             defaulted_ids.add(r.id)
 
     if invalid_ids:

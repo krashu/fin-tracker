@@ -198,6 +198,34 @@ def test_cold_start_prefill_resolves_from_seed(engine: Engine) -> None:
         assert tag_map[canon] == food_id
 
 
+def test_seed_tags_sip_and_broker_debits_as_investments(engine: Engine) -> None:
+    """SIP and broker debits are investments, so they stay out of spending. A broker's AMC or
+    DP charge is a fee, but no seed says so: the import keyword does (ADR-0011 rule 14)."""
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    with factory() as s:
+        u = auth_service.register_user(
+            s, email="sip-and-broker@example.com", password="correct horse battery"
+        )
+        resolver = load_alias_resolver(s, user_id=u.id)
+        tag_map = prefetch_tag_map(s, user_id=u.id, resolver=resolver)
+        mf = _category_id(s, u.id, "Mutual Funds & SIPs")
+        stocks = _category_id(s, u.id, "Stocks & ETFs")
+        expected = {
+            "ACH D- INDIAN CLEARING CORP-ABCD1234": mf,
+            "NACH DR ICCL MF": mf,
+            "ACH Debit - UTI Mutual Fund": mf,
+            "UPI/123456/UPSTOX SECURITIES/fund add": stocks,
+            "NEFT-ANGEL ONE LIMITED": stocks,
+            "NEFT-ANGEL BROKING LTD": stocks,
+            "NEFT/ZERODHA BROKING LTD": stocks,
+        }
+        got = {
+            narration: tag_map.get(resolver.canonical(normalize_merchant(narration)))
+            for narration in expected
+        }
+        assert got == expected
+
+
 def test_seed_does_not_fold_uber_eats_onto_uber(engine: Engine) -> None:
     """A sub-brand in a different category must not share the parent brand's key.
 

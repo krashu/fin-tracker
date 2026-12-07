@@ -8,52 +8,67 @@ Pure Python implementation using `pyxirr` (no Polars dependency):
 5. Max drawdown & annualized volatility
 6. Period performance breakdown (1M, 3M, 6M, 1Y, 3Y, 5Y, All)
 7. Family member / account attribution
-8. Write-through snapshot caching & invalidation
+8. Epoch-and-prices-version cached timeseries
 """
 
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any
+from decimal import Decimal
+from typing import Any, Protocol
 from uuid import UUID
 
 from pyxirr import xirr as _pyxirr_xirr
-from sqlalchemy import delete, insert, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core import clock
 from app.core.fiscal_year import fy_start_year
 from app.core.log_config import get_logger
-from app.models.benchmark import Benchmark, BenchmarkNav
 from app.models.instrument import Instrument
 from app.models.investment_account import InvestmentAccount
 from app.models.investment_transaction import InvestmentTransaction
-from app.models.market_pricing import MarketInstrument
-from app.models.portfolio_daily_snapshot import PortfolioDailySnapshot
 from app.schemas.portfolio_timeseries import (
     PeriodPerformance,
     PortfolioTimeseriesPoint,
     PortfolioTimeseriesResponse,
     ScopeTypeStr,
 )
-from app.services.holdings_service import max_staleness_days
-from app.services.market_pricing import (
-    filled_series,
-    get_instrument,
-    splits_for,
-)
+from app.services.market_pricing import PriceBook, Valuation, daily_by_key
+from app.services.market_pricing.version import prices_version
 
 logger = get_logger(__name__)
 
 _EPS = 1e-9
+_UNITS_EPS = Decimal("1e-9")
 
 # In-memory epoch cache for timeseries calculation results
 _TIMESERIES_CACHE: dict[tuple[Any, ...], tuple[datetime, PortfolioTimeseriesResponse]] = {}
 _USER_TX_EPOCHS: dict[UUID, int] = defaultdict(int)
+# ``to_date`` is client-chosen, so the key space is open-ended; evict the oldest entry past this.
+_TIMESERIES_CACHE_MAX = 256
+
+
+def _cache_put(key: tuple[Any, ...], response: PortfolioTimeseriesResponse) -> None:
+    _TIMESERIES_CACHE[key] = (clock.naive_utcnow(), response)
+    while len(_TIMESERIES_CACHE) > _TIMESERIES_CACHE_MAX:
+        oldest = min(_TIMESERIES_CACHE, key=lambda k: _TIMESERIES_CACHE[k][0])
+        del _TIMESERIES_CACHE[oldest]
+
+
+def _trim_from(
+    response: PortfolioTimeseriesResponse, from_date: date | None
+) -> PortfolioTimeseriesResponse:
+    """The response limited to points on/after ``from_date``; the cached original is untouched."""
+    if from_date is None:
+        return response
+    return response.model_copy(
+        update={"points": [p for p in response.points if p.date >= from_date]}
+    )
 
 
 def bump_user_tx_epoch(user_id: UUID) -> None:
@@ -73,31 +88,10 @@ def invalidate_portfolio_cache(user_id: UUID | None = None) -> None:
         bump_user_tx_epoch(user_id)
 
 
-def invalidate_portfolio_snapshots(
-    session: Session,
-    user_id: UUID,
-    from_date: date,
-    scope_type: str | None = None,
-    scope_id: int | None = None,
-) -> int:
-    """Prune cached snapshots on or after from_date and bust in-memory epoch cache."""
-    bump_user_tx_epoch(user_id)
-    stmt = delete(PortfolioDailySnapshot).where(
-        PortfolioDailySnapshot.user_id == user_id,
-        PortfolioDailySnapshot.snapshot_date >= from_date,
-    )
-    if scope_type is not None:
-        stmt = stmt.where(PortfolioDailySnapshot.scope_type == scope_type)
-    if scope_id is not None:
-        stmt = stmt.where(PortfolioDailySnapshot.scope_id == scope_id)
-    res = session.execute(stmt)
-    return int(getattr(res, "rowcount", 0))
-
-
 @dataclass(frozen=True, slots=True)
 class TradeItem:
     member: str
-    price_key: str
+    instrument_id: int
     trade_date: date
     units: float  # + bought, - sold
     amount: float  # + paid in (cash outflow from investor), - taken out
@@ -194,17 +188,22 @@ def compute_xirr(dates: Sequence[date], amounts: Sequence[float]) -> float | Non
         return None
 
 
-def instrument_to_price_key(inst: Instrument) -> str:
-    """Map user-owned Instrument to market pricing price_key."""
-    if inst.isin and inst.isin.startswith("INF"):
-        return inst.isin
-    if inst.symbol.startswith("INF") and len(inst.symbol) == 12:
-        return inst.symbol
-    if inst.amfi_code and inst.asset_class == "indian_mf":
-        return f"AMFI:{inst.amfi_code}"
-    if inst.exchange in ("NSE", "BSE", "NASDAQ", "NYSE"):
-        return f"{inst.exchange}:{inst.symbol}"
-    return inst.symbol
+# The daily series has one point per calendar day (weekends carry the last price), so its
+# returns annualise by calendar days, not trading days.
+_DAYS_PER_YEAR = 365.0
+
+
+class Valuer(Protocol):
+    """What the report needs from prices: a per-unit INR value of an instrument on a day."""
+
+    def value_on(self, instrument_id: int, day: date) -> Valuation | None: ...
+
+
+class _NoPrices:
+    """The valuer for a report with no trades, which never asks it for a value."""
+
+    def value_on(self, instrument_id: int, day: date) -> Valuation | None:
+        return None
 
 
 def load_user_trades(
@@ -221,7 +220,12 @@ def load_user_trades(
 
     acc_stmt = select(InvestmentAccount).where(InvestmentAccount.user_id == user_id)
     accounts = session.scalars(acc_stmt).all()
-    acc_map = {a.id: a.name for a in accounts}
+    # Account names aren't unique per user and the member label is the grouping key, so a
+    # repeated name gets its id appended instead of merging two accounts into one member.
+    name_counts = Counter(a.name for a in accounts)
+    acc_map = {
+        a.id: (a.name if name_counts[a.name] == 1 else f"{a.name} (#{a.id})") for a in accounts
+    }
 
     txn_stmt = select(InvestmentTransaction).where(InvestmentTransaction.user_id == user_id)
     if scope_type == "account" and scope_id is not None and scope_id > 0:
@@ -235,7 +239,6 @@ def load_user_trades(
         inst = inst_map.get(t.instrument_id)
         if inst is None:
             continue
-        key = instrument_to_price_key(inst)
         member = acc_map.get(t.account_id, "Self")
 
         units = float(t.units)
@@ -248,7 +251,7 @@ def load_user_trades(
             trades.append(
                 TradeItem(
                     member=member,
-                    price_key=key,
+                    instrument_id=t.instrument_id,
                     trade_date=t.date,
                     units=units,
                     amount=(gross_paise + fees_paise) / 100.0,
@@ -260,7 +263,7 @@ def load_user_trades(
             trades.append(
                 TradeItem(
                     member=member,
-                    price_key=key,
+                    instrument_id=t.instrument_id,
                     trade_date=t.date,
                     units=-units,
                     amount=-(gross_paise - fees_paise) / 100.0,
@@ -272,7 +275,7 @@ def load_user_trades(
             trades.append(
                 TradeItem(
                     member=member,
-                    price_key=key,
+                    instrument_id=t.instrument_id,
                     trade_date=t.date,
                     units=0.0,
                     amount=0.0,
@@ -284,7 +287,7 @@ def load_user_trades(
             trades.append(
                 TradeItem(
                     member=member,
-                    price_key=key,
+                    instrument_id=t.instrument_id,
                     trade_date=t.date,
                     units=units,
                     amount=0.0,
@@ -300,17 +303,17 @@ def calculate_portfolio_report(
     session: Session,
     trades: Sequence[TradeItem],
     *,
+    book: Valuer,
     end: date | None = None,
     benchmark_key: str | None = "INDEX:NSEI",
-    benchmark_id: int | None = None,
     base_currency: str = "INR",
-    apply_splits: bool = True,
 ) -> PortfolioReport:
     """Analyze a portfolio given a stream of trades and reference pricing.
 
     Implements:
     - Asymmetric BOD Inflows / EOD Outflows True Daily TWR (W=1 Inflows, W=0 Outflows).
-    - Multi-currency USD -> INR conversion via daily FX rate.
+    - Every position valued through ``book`` (ADR-0022): market price, then manual valuation,
+      then trade price, USD at that day's FX. An instrument with no value counts as 0 and is noted.
     - Cambridge Associates mPME counterfactual benchmark replay.
     - Continuous frozen TWR linking across zero-holdings liquidation gaps.
     """
@@ -347,84 +350,48 @@ def calculate_portfolio_report(
         )
 
     start_date = min(t.trade_date for t in valid_trades)
-    distinct_keys = sorted({t.price_key for t in valid_trades})
-    all_keys = set(distinct_keys)
-    if benchmark_key:
-        all_keys.add(benchmark_key)
-    # Pre-add FX if needed for USD equities or US benchmarks
-    all_keys.add("FX:USDINR")
-
-    # Preload instruments, splits, and filled daily series
-    instruments: dict[str, MarketInstrument] = {}
-    splits_by_key: dict[str, list[Any]] = {}
-    prices_by_key: dict[str, dict[date, float]] = {}
     notes: list[str] = []
 
-    for key in all_keys:
-        inst = get_instrument(session, key)
-        if inst is None:
-            if key != "FX:USDINR":
-                notes.append(f"{key}: no market prices cached")
-            continue
-        instruments[key] = inst
-        if apply_splits:
-            splits_by_key[key] = splits_for(session, inst.id)
-        series = filled_series(session, inst.id, start_date, end_date)
-        prices_by_key[key] = {p.day: p.nav_micros / 10_000.0 for p in series}
+    # Benchmark leg (INR index funds): the stored closes of the key (ADR-0022 rule 18). Days
+    # before the first close carry that close backwards, so a portfolio that starts before the
+    # benchmark's history still replays into it instead of reading 0.
+    bench_prices: dict[date, float] | None = None
+    if benchmark_key:
+        closes = daily_by_key(session, benchmark_key, start_date, end_date)
+        if closes:
+            bench_prices = {day: float(close) for day, close in closes}
+            first_day, first_close = closes[0]
+            day = start_date
+            while day < first_day:
+                bench_prices[day] = float(first_close)
+                day += timedelta(days=1)
+        else:
+            notes.append(f"{benchmark_key}: no market prices cached")
 
-    # Load benchmark prices from BenchmarkNav if benchmark_id is provided or resolved
-    resolved_benchmark_id = benchmark_id
-    if resolved_benchmark_id is None and benchmark_key and benchmark_key not in prices_by_key:
-        first_b = session.scalar(
-            select(Benchmark).where(Benchmark.archived_at.is_(None)).order_by(Benchmark.id.asc())
-        )
-        if first_b:
-            resolved_benchmark_id = first_b.id
+    # Instruments the book has no value for; each is noted and logged once and counts as 0.
+    unpriced: set[int] = set()
 
-    if resolved_benchmark_id is not None:
-        nav_rows = session.execute(
-            select(BenchmarkNav.nav_date, BenchmarkNav.nav)
-            .where(BenchmarkNav.benchmark_id == resolved_benchmark_id)
-            .order_by(BenchmarkNav.nav_date.asc())
-        ).all()
-        if nav_rows:
-            target_b_key = benchmark_key or "INDEX:NSEI"
-            raw_navs = {r.nav_date: float(r.nav) for r in nav_rows}
-            sorted_dates = sorted(raw_navs.keys())
-            if sorted_dates:
-                b_map: dict[date, float] = {}
-                curr_p = raw_navs[sorted_dates[0]]
-                cur_d = min(start_date, sorted_dates[0])
-                while cur_d <= end_date:
-                    if cur_d in raw_navs:
-                        curr_p = raw_navs[cur_d]
-                    b_map[cur_d] = curr_p
-                    cur_d += timedelta(days=1)
-                prices_by_key[target_b_key] = b_map
-
-    # Chronological fallback trade price for instruments without daily market data
-    last_trade_price: dict[str, float] = {}
-
-    # Benchmark preparation (Cambridge Associates mPME)
-    b_inst = instruments.get(benchmark_key) if benchmark_key else None
-    is_b_usd = b_inst is not None and b_inst.currency == "USD"
-    fx_series = prices_by_key.get("FX:USDINR", {})
+    def value_inr(instrument_id: int, units: Decimal, d: date) -> float:
+        """The position's INR value on ``d``: the whole paise of ``value_paise``, in rupees."""
+        valuation = book.value_on(instrument_id, d)
+        if valuation is None:
+            if instrument_id not in unpriced:
+                unpriced.add(instrument_id)
+                logger.warning("valuation_missing", instrument_id=instrument_id, day=d)
+            return 0.0
+        return valuation.value_paise(units)[1] / 100.0
 
     def get_b_price_inr(d: date) -> float:
-        if not benchmark_key or benchmark_key not in prices_by_key:
+        if not benchmark_key or bench_prices is None:
             return 0.0
-        base_p = prices_by_key[benchmark_key].get(d, 0.0)
-        if is_b_usd and base_p > _EPS:
-            fx = fx_series.get(d, 84.0)
-            return base_p * fx
-        return base_p
+        return bench_prices.get(d, 0.0)
 
     # Group trades by date
     trades_by_date: dict[date, list[TradeItem]] = defaultdict(list)
     for t in valid_trades:
         trades_by_date[t.trade_date].append(t)
 
-    current_units: dict[str, float] = defaultdict(float)
+    current_units: dict[int, Decimal] = defaultdict(Decimal)
     daily_points: list[DailyValuationPoint] = []
 
     cum_net_invested = 0.0
@@ -446,52 +413,27 @@ def calculate_portfolio_report(
 
         # Pre-trade valuation today (V_{d, pre}) using existing units at today's prices
         pre_trade_val = 0.0
-        for key, units in current_units.items():
-            if abs(units) <= _EPS:
+        for instrument_id, units in current_units.items():
+            if abs(units) <= _UNITS_EPS:
                 continue
-            pr = prices_by_key.get(key, {}).get(curr_day)
-            if pr is None:
-                pr = last_trade_price.get(key, 0.0)
-            inst_obj = instruments.get(key)
-            if inst_obj is not None and inst_obj.currency == "USD":
-                pr = pr * fx_series.get(curr_day, 84.0)
-            pre_trade_val += units * pr
+            pre_trade_val += value_inr(instrument_id, units, curr_day)
 
         # Process trades on this day
         if curr_day in trades_by_date:
-            day_units_by_key: dict[str, float] = defaultdict(float)
-            day_amt_by_key: dict[str, float] = defaultdict(float)
             for t in trades_by_date[curr_day]:
-                current_units[t.price_key] += t.units
+                current_units[t.instrument_id] += Decimal(str(t.units))
                 day_net_inflow += t.amount
                 if t.amount > 0:
                     day_gross_inflow += t.amount
                 day_dividend += t.dividend
                 cum_net_invested += t.amount
-                if abs(t.units) > _EPS:
-                    day_units_by_key[t.price_key] += t.units
-                    day_amt_by_key[t.price_key] += t.amount
-
-            for k, u in day_units_by_key.items():
-                if abs(u) > _EPS:
-                    last_trade_price[k] = abs(day_amt_by_key[k] / u)
 
         # Value current units in INR
         day_value = 0.0
-        for key, units in current_units.items():
-            if abs(units) <= _EPS:
+        for instrument_id, units in current_units.items():
+            if abs(units) <= _UNITS_EPS:
                 continue
-            price = prices_by_key.get(key, {}).get(curr_day)
-            if price is None:
-                price = last_trade_price.get(key, 0.0)
-
-            # FX conversion if US equity
-            inst_obj = instruments.get(key)
-            if inst_obj is not None and inst_obj.currency == "USD":
-                fx = fx_series.get(curr_day, 84.0)
-                price = price * fx
-
-            day_value += units * price
+            day_value += value_inr(instrument_id, units, curr_day)
 
         # Asymmetric BOD Inflows / EOD Outflows True Daily TWR
         # Denom_d = V_{d-1} + max(0, CF_net) if > 0 else CF_in_gross
@@ -578,7 +520,7 @@ def calculate_portfolio_report(
     if len(daily_returns) > 1:
         mean_r = sum(daily_returns) / len(daily_returns)
         var_r = sum((r - mean_r) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
-        annualized_vol: float | None = math.sqrt(var_r * 252.0)
+        annualized_vol: float | None = math.sqrt(var_r * _DAYS_PER_YEAR)
     else:
         annualized_vol = None
 
@@ -624,20 +566,16 @@ def calculate_portfolio_report(
 
     for m in members:
         m_trades = [t for t in valid_trades if t.member == m]
-        m_units: dict[str, float] = defaultdict(float)
+        m_units: dict[int, Decimal] = defaultdict(Decimal)
         m_net_inv = 0.0
         for t in m_trades:
-            m_units[t.price_key] += t.units
+            m_units[t.instrument_id] += Decimal(str(t.units))
             m_net_inv += t.amount
 
         m_val = 0.0
-        for k, u in m_units.items():
-            if abs(u) > _EPS:
-                pr = prices_by_key.get(k, {}).get(end_date) or last_trade_price.get(k, 0.0)
-                inst_obj = instruments.get(k)
-                if inst_obj is not None and inst_obj.currency == "USD":
-                    pr = pr * fx_series.get(end_date, 84.0)
-                m_val += u * pr
+        for instrument_id, u in m_units.items():
+            if abs(u) > _UNITS_EPS:
+                m_val += value_inr(instrument_id, u, end_date)
 
         m_dates = [t.trade_date for t in m_trades if abs(t.amount) > _EPS]
         m_amounts = [-t.amount for t in m_trades if abs(t.amount) > _EPS]
@@ -657,6 +595,8 @@ def calculate_portfolio_report(
                 weight=weight,
             )
         )
+
+    notes.extend(f"instrument {i}: no price available" for i in sorted(unpriced))
 
     return PortfolioReport(
         start_date=start_date,
@@ -750,7 +690,7 @@ def compute_period_performances(
         if len(returns) > 1:
             mean_r = sum(returns) / len(returns)
             var_r = sum((r - mean_r) ** 2 for r in returns) / (len(returns) - 1)
-            vol = math.sqrt(var_r * 252.0)
+            vol = math.sqrt(var_r * _DAYS_PER_YEAR)
         else:
             vol = None
 
@@ -816,44 +756,6 @@ def compute_period_performances(
     return results
 
 
-def persist_portfolio_snapshots(
-    session: Session,
-    user_id: UUID,
-    scope_type: str,
-    scope_id: int,
-    points: list[PortfolioTimeseriesPoint],
-) -> None:
-    """Bulk write or replace daily snapshots in portfolio_daily_snapshots."""
-    if not points:
-        return
-    dates = [p.date for p in points]
-    min_d, max_d = min(dates), max(dates)
-    session.execute(
-        delete(PortfolioDailySnapshot).where(
-            PortfolioDailySnapshot.user_id == user_id,
-            PortfolioDailySnapshot.scope_type == scope_type,
-            PortfolioDailySnapshot.scope_id == scope_id,
-            PortfolioDailySnapshot.snapshot_date.between(min_d, max_d),
-        )
-    )
-    rows = [
-        {
-            "user_id": user_id,
-            "scope_type": scope_type,
-            "scope_id": scope_id,
-            "snapshot_date": p.date,
-            "portfolio_value_paise": p.portfolio_value_paise,
-            "invested_capital_paise": p.invested_capital_paise,
-            "net_cashflow_paise": p.net_cashflow_paise,
-            "twr_index_micros": p.twr_index_micros,
-            "benchmark_value_paise": p.benchmark_value_paise,
-            "created_at": clock.naive_utcnow(),
-        }
-        for p in points
-    ]
-    session.execute(insert(PortfolioDailySnapshot), rows)
-
-
 def _scope_metadata(
     session: Session,
     user_id: UUID,
@@ -861,8 +763,14 @@ def _scope_metadata(
     scope_type: str,
     scope_id: int | None,
     as_of: date,
+    book: PriceBook | None,
 ) -> tuple[list[str], datetime | None, int | None]:
-    """Compute asset-class scope and NAV valuation freshness for the active scope."""
+    """Compute asset-class scope and price freshness for the active scope.
+
+    Freshness counts only instruments valued from a market close or a manual valuation: the
+    newest and the oldest ``as_of`` of ``book.latest``. A trade-priced instrument has no
+    valuation date to be fresh or stale, so it is left out.
+    """
     inst_rows = session.scalars(
         select(Instrument).where(
             Instrument.user_id == user_id,
@@ -898,17 +806,36 @@ def _scope_metadata(
     scoped_insts = [inst_by_id[iid] for iid in active_ids if iid in inst_by_id]
 
     asset_classes: list[str] = sorted({str(inst.asset_class) for inst in scoped_insts})
-    stamps = [
-        inst.nav_updated_at
-        for inst in scoped_insts
-        if inst.current_nav is not None and inst.nav_updated_at is not None
-    ]
-    last_nav_updated_at = max(stamps) if stamps else None
-    nav_staleness_days = max_staleness_days(
-        (inst.nav_updated_at for inst in scoped_insts if inst.current_nav is not None),
-        as_of=as_of,
-    )
+    as_ofs: list[date] = []
+    if book is not None:
+        for inst in scoped_insts:
+            valuation = book.latest(inst.id)
+            if valuation is not None and valuation.source in ("market", "manual"):
+                as_ofs.append(valuation.as_of)
+    newest = max(as_ofs) if as_ofs else None
+    last_nav_updated_at = clock.as_valuation_stamp(newest) if newest else None
+    nav_staleness_days = (as_of - min(as_ofs)).days if as_ofs else None
     return asset_classes, last_nav_updated_at, nav_staleness_days
+
+
+def _load_book(
+    session: Session, user_id: UUID, trades: Sequence[TradeItem], end_date: date
+) -> PriceBook | None:
+    """A PriceBook over the instruments these trades touch, archived ones included.
+
+    ``None`` when there are no trades. The window opens at the earliest trade, or at ``end_date``
+    when every trade is later than that.
+    """
+    if not trades:
+        return None
+    ids = {t.instrument_id for t in trades}
+    instruments = session.scalars(
+        select(Instrument).where(Instrument.user_id == user_id, Instrument.id.in_(ids))
+    ).all()
+    start = min(min(t.trade_date for t in trades), end_date)
+    return PriceBook.load(
+        session, user_id=user_id, instruments=instruments, start=start, end=end_date
+    )
 
 
 def get_or_compute_portfolio_timeseries(
@@ -922,34 +849,27 @@ def get_or_compute_portfolio_timeseries(
     benchmark_key: str | None = "INDEX:NSEI",
     benchmark_id: int | None = None,
     benchmark_name: str | None = "Nifty 50",
-    persist: bool = False,
 ) -> PortfolioTimeseriesResponse:
     """High-performance compute-on-read timeseries generator with in-memory epoch cache."""
     resolved_scope_id = scope_id or 0
     end_date = to_date or clock.today()
     epoch = _USER_TX_EPOCHS.get(user_id, 0)
+    # Read before the compute below: a sync that commits meanwhile makes the next read miss.
+    version = prices_version()
     cache_key = (
         user_id,
         scope_type,
         resolved_scope_id,
-        from_date,
         end_date,
         benchmark_id,
         benchmark_key,
+        version,
         epoch,
     )
 
     if cache_key in _TIMESERIES_CACHE:
-        cached_time, resp = _TIMESERIES_CACHE[cache_key]
-        if persist and resp.points:
-            persist_portfolio_snapshots(
-                session,
-                user_id,
-                scope_type,
-                resolved_scope_id,
-                resp.points,
-            )
-        return resp
+        _, resp = _TIMESERIES_CACHE[cache_key]
+        return _trim_from(resp, from_date)
 
     trades = load_user_trades(
         session,
@@ -958,12 +878,14 @@ def get_or_compute_portfolio_timeseries(
         scope_id=resolved_scope_id,
     )
 
+    book = _load_book(session, user_id, trades, end_date)
+
     report = calculate_portfolio_report(
         session,
         trades,
+        book=book or _NoPrices(),
         end=end_date,
         benchmark_key=benchmark_key,
-        benchmark_id=benchmark_id,
     )
 
     asset_classes, last_nav_updated_at, nav_staleness_days = _scope_metadata(
@@ -972,6 +894,7 @@ def get_or_compute_portfolio_timeseries(
         scope_type=scope_type,
         scope_id=resolved_scope_id,
         as_of=end_date,
+        book=book,
     )
 
     if not report.daily_series:
@@ -988,7 +911,7 @@ def get_or_compute_portfolio_timeseries(
             points=[],
             periods=[],
         )
-        _TIMESERIES_CACHE[cache_key] = (clock.naive_utcnow(), resp)
+        _cache_put(cache_key, resp)
         return resp
 
     # Convert report daily_series to API points
@@ -1010,18 +933,6 @@ def get_or_compute_portfolio_timeseries(
             )
         )
 
-    if persist:
-        persist_portfolio_snapshots(
-            session,
-            user_id,
-            scope_type,
-            resolved_scope_id,
-            all_points,
-        )
-
-    # Slice for response if from_date specified
-    filtered_points = [pt for pt in all_points if pt.date >= from_date] if from_date else all_points
-
     periods = compute_period_performances(report.daily_series, trades, end_date)
 
     response = PortfolioTimeseriesResponse(
@@ -1034,9 +945,10 @@ def get_or_compute_portfolio_timeseries(
         asset_classes=asset_classes,
         last_nav_updated_at=last_nav_updated_at,
         nav_staleness_days=nav_staleness_days,
-        points=filtered_points,
+        points=all_points,
         periods=periods,
     )
 
-    _TIMESERIES_CACHE[cache_key] = (clock.naive_utcnow(), response)
-    return response
+    # Cache the full series; ``from_date`` only trims what this caller gets back.
+    _cache_put(cache_key, response)
+    return _trim_from(response, from_date)

@@ -19,7 +19,6 @@ from app.api.deps import CurrentUserId, SessionDep
 from app.core import clock
 from app.models import InvestmentAccount
 from app.schemas import HoldingRead, HoldingsResponse
-from app.services.fx_service import latest_rate
 from app.services.holdings_service import compute_holdings
 
 router = APIRouter(prefix="/holdings", tags=["holdings"])
@@ -43,11 +42,9 @@ def list_holdings(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="investment account not found",
             )
-    usd_inr = latest_rate(session)
     holdings = compute_holdings(
         session,
         user_id=user_id,
-        usd_inr_rate=usd_inr,
         as_of=clock.today(),
         account_id=account_id,
     )

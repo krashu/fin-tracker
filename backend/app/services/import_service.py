@@ -78,10 +78,19 @@ from app.parsers import (
     StatementParser,
 )
 from app.parsers.base import parse_statement
-from app.services.category_service import CASHBACK_CATEGORY_NAME, default_category_id
+from app.services.category_service import (
+    CASHBACK_CATEGORY_NAME,
+    FEES_CATEGORY_NAME,
+    default_category_id,
+)
 from app.services.fingerprint import transaction_fingerprint
 from app.services.merchant import merchant_too_long, normalize_merchant
-from app.services.merchant_alias import EMPTY_RESOLVER, load_alias_resolver
+from app.services.merchant_alias import (
+    EMPTY_RESOLVER,
+    alias_tokens,
+    load_alias_resolver,
+    tokens_match,
+)
 from app.services.merchant_labels import prefetch_label_map
 from app.services.occurrence import OccurrenceAllocator
 from app.services.reconciliation_service import is_card_bill_debit, reconcile_batch
@@ -464,6 +473,13 @@ def persist_statement(
         if rows
         else None
     )
+    # The user's active "Bank & Card Fees" (ADR-0011 rule 14), looked up once. None if they
+    # archived or renamed it: an AMC or DP charge is then staged like any other debit.
+    fees_id = (
+        default_category_id(session, user_id=user_id, name=FEES_CATEGORY_NAME, kind="spend")
+        if rows
+        else None
+    )
     # Collected (txn, [label_id, ...]) for prefilled rows — the join rows are
     # inserted after the post-loop flush assigns txn.id (below).
     label_prefills: list[tuple[Transaction, list[int]]] = []
@@ -510,6 +526,17 @@ def persist_statement(
             # rewards). It is a keyword default, not an F3 suggestion, so the
             # acceptance metric's auto_category_id is left NULL (ADR-0013).
             category_id = cashback_id
+            auto_category_id = None
+        elif (
+            fees_id is not None
+            and txn_type == "spend"
+            and not card_bill_debit
+            and is_fee_charge(normalized)
+        ):
+            # A demat AMC or DP charge goes to "Bank & Card Fees" whatever the broker's tag rule
+            # says, so no merchant rule, however long its pattern, carries a fee out of spending.
+            # A keyword default like cashback's, so auto_category_id stays NULL (ADR-0011 rule 14).
+            category_id = fees_id
             auto_category_id = None
 
         txn = Transaction(
@@ -571,7 +598,7 @@ def persist_statement(
     for txn, prefill_label_ids in label_prefills:
         link_labels(session, txn_id=txn.id, user_id=user_id, label_ids=prefill_label_ids)
 
-    # Balance reconciliation (PRD §F1/§F4a, migration 0030). Stamp the statement's
+    # Balance reconciliation (PRD §F1/§F4a). Stamp the statement's
     # own metadata on EVERY import, including a re-upload — unlike imported_count /
     # skipped_count / status above, this isn't "the first import's outcome": same
     # file in, same metadata out, and a re-upload repairs a batch stamped before
@@ -645,6 +672,28 @@ def is_cashback_credit(merchant_raw: str) -> bool:
     prefill at commit and not teach it — one rule, not two copies that can drift.
     """
     return bool(_CASHBACK_RE.search(merchant_raw))
+
+
+# Token runs that name a demat account's annual maintenance (AMC) or depository (DP) charge.
+# ``amc`` alone is not one: a fund house prints it on a SIP debit ("HDFC AMC LTD").
+_FEE_CHARGE_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("amc", "charges"),
+    ("amc", "chgs"),
+    ("dp", "charges"),
+    ("dp", "chgs"),
+)
+
+
+def is_fee_charge(merchant_normalized: str) -> bool:
+    """Whether ``merchant_normalized`` names a demat AMC or DP charge (ADR-0011 rule 14).
+
+    Matched on alias tokens, so ``broking/amc charges`` and ``amc-chgs`` both count. Picks the
+    "Bank & Card Fees" prefill at staging (:func:`import_statement`), and is exported so
+    ``app.api.v1.imports.commit_import_batch`` can recognise that prefill at commit and not
+    teach it, as with :func:`is_cashback_credit`.
+    """
+    tokens = alias_tokens(merchant_normalized)
+    return any(tokens_match(phrase, tokens) for phrase in _FEE_CHARGE_PHRASES)
 
 
 def _map_type(row: RawTransaction) -> TransactionTypeStr:

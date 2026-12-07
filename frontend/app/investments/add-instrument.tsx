@@ -36,6 +36,7 @@ import {
   type AssetClass,
   type Exchange,
   type InstrumentCreate,
+  type PricingMode,
 } from "@/lib/api/client";
 import { Field, PickerButton, TextInput } from "@/components/form/fields";
 import { toLocalYMD } from "@/lib/dates";
@@ -43,6 +44,15 @@ import { ASSET_CLASS_LABELS, EXCHANGE_LABELS } from "@/lib/investments";
 
 const ASSET_CLASSES = Object.keys(ASSET_CLASS_LABELS) as AssetClass[];
 const EXCHANGES = Object.keys(EXCHANGE_LABELS) as Exchange[];
+
+// `undefined` is "Automatic": the field is left out and the server picks market where the
+// class has a price feed. Only an explicit choice travels, so a server-side default change
+// reaches this form without an edit here.
+const PRICING_MODE_CHOICES: { value: PricingMode | undefined; label: string }[] = [
+  { value: undefined, label: "Automatic (default)" },
+  { value: "market", label: "Market price" },
+  { value: "manual", label: "Manual valuation" },
+];
 
 export function AddInstrumentDialog({ onClose }: { onClose: () => void }) {
   const queryClient = useQueryClient();
@@ -54,6 +64,7 @@ export function AddInstrumentDialog({ onClose }: { onClose: () => void }) {
   const [nav, setNav] = useState("");
   const today = toLocalYMD(new Date());
   const [navAsOf, setNavAsOf] = useState(today);
+  const [pricingMode, setPricingMode] = useState<PricingMode | undefined>(undefined);
 
   const [pickedCurrency, setPickedCurrency] = useState<
     InstrumentCreate["currency"] | undefined
@@ -88,6 +99,7 @@ export function AddInstrumentDialog({ onClose }: { onClose: () => void }) {
         current_nav: nav.trim() || null,
         // Only travels with a price — a date for no price is a 422.
         nav_as_of: hasNav ? navAsOf : null,
+        ...(pricingMode ? { pricing_mode: pricingMode } : {}),
       };
       return createInstrument(body);
     },
@@ -217,6 +229,23 @@ export function AddInstrumentDialog({ onClose }: { onClose: () => void }) {
               />
             </Field>
           </div>
+
+          <Field label="Pricing">
+            <PickerButton
+              label={
+                PRICING_MODE_CHOICES.find((c) => c.value === pricingMode)?.label ?? ""
+              }
+            >
+              {PRICING_MODE_CHOICES.map((c) => (
+                <DropdownMenuItem
+                  key={c.label}
+                  onSelect={() => setPricingMode(c.value)}
+                >
+                  {c.label}
+                </DropdownMenuItem>
+              ))}
+            </PickerButton>
+          </Field>
 
           {/* Only once there's a price to date. `max` mirrors the server's future-date
               422 so the picker refuses it before the round-trip. */}

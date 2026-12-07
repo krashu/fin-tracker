@@ -51,7 +51,7 @@ A privacy-first, self-hosted personal finance tracker for Indian banks and globa
   - Canonical transaction-CSV and Excel (`.xlsx`) import for MFs & equities (header aliases are seeded with Zerodha Console's tradebook, so most broker exports import without renaming).
   - US stocks/ETFs via INDmoney transaction export, with FX stamped at each transaction date.
   - INR home currency with USD investment rollup.
-  - Manually triggered NAV/price refresh (AMFI NAVAll for mutual funds, a public quote feed for Indian equities).
+  - Daily NAV/price sync (AMFI NAVAll for mutual funds, a public quote feed for Indian equities) at 10:30 IST by default, with a catch-up sync on boot and a manual **Refresh prices** button. `PRICE_REFRESH_MODE` switches between `auto`, `manual`, and `off`.
   - Whole-portfolio XIRR and alpha against Indian benchmark index funds, including the rupee gap.
 - 🧾 **Tax & Capital Gains Reporting**: Financial-year capital-gains statement (FIFO lot matching, STCG / LTCG / debt-slab buckets, ₹1.25L equity-LTCG exemption), dividend-income summary, and a separate intraday-trades listing. These are statements to reconcile against your broker/AMC reports and AIS / Form 26AS — not tax advice.
 - 💾 **Backup & Restore**: **Settings → Backup** downloads a zip of CSVs (`metadata.json`, `accounts.csv`, `categories.csv`, `transactions.csv`) and restores it additively — rows already present are skipped, never overwritten. Investments round-trip through the investment importer instead.
@@ -61,7 +61,7 @@ Full scope in [PRD.md](PRD.md).
 
 ### Not built yet
 
-Statement import is PDF-only (no CSV or netbanking-XLS parser). Google Drive sync, scheduled NAV refresh, capital-loss set-off, and a net-worth-over-time trend are specced in the PRD but not implemented. See [PRD.md § Roadmap](PRD.md#roadmap).
+Statement import is PDF-only (no CSV or netbanking-XLS parser). Two statement layouts are refused rather than guessed: ICICI's netbanking "Detailed Statement" export, and SBI combined e-account files that hold savings and loan sections together. Google Drive sync and capital-loss set-off are specced in the PRD but not implemented. See [PRD.md § Roadmap](PRD.md#roadmap).
 
 ## Architecture
 
@@ -272,7 +272,9 @@ Environment variables live in `.env` at the project root (copy from [.env.exampl
 | `RATE_LIMIT_TRUST_PROXY`       | unset                                    | Key the auth rate limiter on `X-Forwarded-For`; only behind a proxy you control.                 |
 | `FRONTEND_DIST_DIR`            | unset                                    | Serve a static frontend build from FastAPI (used by the FastAPI Cloud deploy).                   |
 | `V1_USER_ID`                   | `00000000-0000-0000-0000-000000000001`   | Fixed UUID of the seeded first user; the app refuses to boot if it does not match.               |
-| `AMFI_NAVALL_URL`, `YAHOO_QUOTE_BASE_URL`, `MFAPI_BASE_URL`, `NAV_FETCH_TIMEOUT_SECS` | public feeds, `5.0` s timeout | Price and NAV feed endpoints; override only to use a mirror. |
+| `AMFI_NAVALL_URL`, `YAHOO_QUOTE_BASE_URL`, `MFAPI_BASE_URL`, `PRICE_FETCH_TIMEOUT_SECS` | public feeds, `5.0` s timeout | Price and NAV feed endpoints; override only to use a mirror. The old name `NAV_FETCH_TIMEOUT_SECS` still works. |
+| `PRICE_REFRESH_MODE`           | `auto`                                   | `auto` syncs prices at start and daily, `manual` only on the Refresh prices button, `off` never.  |
+| `PRICE_REFRESH_AT`             | `10:30`                                  | Time of the daily price sync, in IST (`HH:MM`).                                                  |
 
 The `*_TEST_PWD` variables in `.env.example` only supply passwords for your own gitignored statements in the real-PDF parser tests.
 

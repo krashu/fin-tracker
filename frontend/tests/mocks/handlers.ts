@@ -4,13 +4,12 @@ import type {
   AssetClassCurrencies,
   AuthConfig,
   AuthUser,
-  BenchmarkRefreshSummary,
   CategoryRead,
   CategoryTreeRead,
   LabelRead,
   MerchantAliasRead,
   MerchantRuleRead,
-  NavRefreshSummary,
+  PriceStatus,
   RuleWriteResult,
   StatementIssuer,
   TransactionRead,
@@ -67,7 +66,7 @@ export const mockAssetClassCurrencies: AssetClassCurrencies[] = [
   { asset_class: "fd", currencies: ["INR", "USD"], supports_price_feed: false },
   { asset_class: "bond", currencies: ["INR", "USD"], supports_price_feed: false },
   { asset_class: "nps", currencies: ["INR"], supports_price_feed: false },
-  { asset_class: "gold", currencies: ["INR", "USD"], supports_price_feed: false },
+  { asset_class: "gold", currencies: ["INR", "USD"], supports_price_feed: true },
   { asset_class: "other", currencies: ["INR", "USD"], supports_price_feed: false },
 ];
 
@@ -262,23 +261,23 @@ export const mockAuthConfig: AuthConfig = {
   registration_enabled: true,
 };
 
-export const mockNavRefreshSummary: NavRefreshSummary = {
-  mf_updated: 2,
-  equity_updated: 2,
-  unmatched: 0,
-  fetch_errors: 0,
-  stale_skipped: 0,
-  skipped: 0,
-  null_nav_count: 0,
-  catalogue_staleness_days: 1,
-  warnings: [],
-};
-
-export const mockBenchmarkRefreshSummary: BenchmarkRefreshSummary = {
-  benchmarks_refreshed: 2,
-  navs_inserted: 30,
-  fetch_errors: 0,
-  warnings: [],
+/** The default `GET /prices/status`: auto mode, idle, one finished clean run, no errors. */
+export const mockPriceStatus: PriceStatus = {
+  mode: "auto",
+  running: false,
+  next_slot_at: "2026-06-25T05:00:00",
+  refresh_available_at: null,
+  last_run: {
+    trigger: "boot",
+    started_at: "2026-06-24T06:00:01",
+    finished_at: "2026-06-24T06:00:09",
+    outcome: "ok",
+    keys_due: 3,
+    keys_fetched: 3,
+    rows_written: 40,
+    error_categories: [],
+  },
+  instruments: [],
 };
 
 export const mockInvestmentAccounts: InvestmentAccountRead[] = [
@@ -636,12 +635,12 @@ export const handlers = [
     return HttpResponse.json(mockAssetClassCurrencies);
   }),
 
-  http.post("*/api/v1/instruments/refresh-navs", () => {
-    return HttpResponse.json(mockNavRefreshSummary);
+  // --- Price sync (ADR-0022) ---
+  http.get("*/api/v1/prices/status", () => {
+    return HttpResponse.json(mockPriceStatus);
   }),
-
-  http.post("*/api/v1/benchmarks/refresh", () => {
-    return HttpResponse.json(mockBenchmarkRefreshSummary);
+  http.post("*/api/v1/prices/refresh", () => {
+    return HttpResponse.json({ accepted: true }, { status: 202 });
   }),
 
   // --- Investment Accounts Endpoints (ADR-0019) ---

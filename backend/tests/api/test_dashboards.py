@@ -2828,6 +2828,7 @@ def _usd_instrument_with_buy(session: Session, user_id: UUID) -> None:
         currency="USD",
         exchange="NASDAQ",
         current_nav=Decimal("150"),
+        nav_updated_at=datetime(2026, 5, 1),  # a manual valuation counts from its own date
     )
     session.add(inst)
     session.flush()
@@ -2853,14 +2854,11 @@ def test_overview_includes_priced_usd_holding(
     seeded_user: User,
     session: Session,
 ) -> None:
-    """A priced USD holding converts at the newest cached rate and rolls into net
-    worth — the bug was overview() calling compute_holdings without an fx rate,
-    so USD holdings fell out as FX-unavailable.
+    """A priced USD holding converts at the newest cached rate on or before today and rolls
+    into net worth.
 
-    The quote date is FIXED, not ``date.today()``: the route reads ``latest_rate``, which
-    has no as-of date, so nothing here may depend on what the host thinks today is. With
-    the old ``rate_on(on=date.today())`` read this test was silently host-coupled — see
-    ``test_overview_uses_newest_rate_even_if_dated_ahead_of_utc_today``."""
+    The quote date is FIXED, not ``date.today()``, so nothing here depends on what the host
+    thinks today is: the book carries the rate forward to the day it values."""
     session.add(
         FxRateQuote(
             date=date(2026, 5, 20),
@@ -2880,20 +2878,14 @@ def test_overview_includes_priced_usd_holding(
     assert body["fx_unavailable_count"] == 0
 
 
-def test_overview_uses_newest_rate_even_if_dated_ahead_of_utc_today(
+def test_overview_ignores_a_rate_dated_after_today(
     client: TestClient,
     seeded_user: User,
     session: Session,
 ) -> None:
-    """A cache whose only rate is dated AFTER ``clock.today()`` still values the USD holding.
-
-    This is the 00:00–05:30 IST window, made deterministic. ``rate_on`` is
-    ``date <= on`` carry-forward, so under the old ``rate_on(on=date.today())`` read this
-    row was found on the native IST host (local today) and MISSED once the read moved to
-    UTC — dropping the USD leg out of ``net_worth_paise`` for 5.5 hours a day while the
-    Docker UTC stack reported a different number for identical data. ``latest_rate`` has no
-    date predicate, so there is no window to be in.
-    """
+    """A rate dated AFTER ``clock.today()`` is not used: the book values on today's date, finds
+    no stored rate on or before it, and converts at the trade's stamped rate (80), never 1:1
+    (ADR-0022 rule 5). The old route read the newest rate whatever its date (83 here)."""
     session.add(
         FxRateQuote(
             date=clock.today() + timedelta(days=1),
@@ -2907,33 +2899,32 @@ def test_overview_uses_newest_rate_even_if_dated_ahead_of_utc_today(
     _usd_instrument_with_buy(session, seeded_user.id)
 
     body = client.get(f"{_OVERVIEW_URL}?month=2026-05").json()
-    assert body["portfolio_value_paise"] == 150_000 * 83
+    assert body["portfolio_value_paise"] == 150_000 * 80
     assert body["fx_unavailable_count"] == 0
 
 
-def test_overview_usd_holding_without_fx_rate_excluded(
+def test_overview_usd_holding_without_fx_rate_uses_stamped_rate(
     client: TestClient,
     seeded_user: User,
     session: Session,
 ) -> None:
-    """No cached USD→INR rate → the priced USD holding can't roll up to INR, so
-    it is excluded from net worth AND surfaced via fx_unavailable_count (the
-    exclusion is honest, not silent)."""
+    """No cached USD→INR rate: the priced USD holding converts at the rate stamped on its
+    trade (80), so it stays in net worth instead of dropping out as FX-unavailable."""
     _usd_instrument_with_buy(session, seeded_user.id)  # no FxRateQuote seeded
 
     body = client.get(f"{_OVERVIEW_URL}?month=2026-05").json()
-    assert body["portfolio_value_paise"] == 0
-    assert body["net_worth_paise"] == 0
-    assert body["fx_unavailable_count"] == 1
+    assert body["portfolio_value_paise"] == 150_000 * 80
+    assert body["net_worth_paise"] == 150_000 * 80
+    assert body["fx_unavailable_count"] == 0
 
 
-def test_overview_null_nav_holding_contributes_zero(
+def test_overview_null_nav_holding_counts_at_its_trade_price(
     client: TestClient,
     seeded_user: User,
     session: Session,
 ) -> None:
-    """A holding whose instrument has no NAV counts as ₹0 in portfolio value
-    (never its cost) — same rule as /holdings."""
+    """A holding whose instrument has no NAV counts at its trade price in portfolio value
+    (ADR-0022 rule 4) — same rule as /holdings."""
     no_nav = Instrument(
         user_id=seeded_user.id,
         symbol="INF000NONAV1",
@@ -2964,8 +2955,8 @@ def test_overview_null_nav_holding_contributes_zero(
     session.commit()
 
     body = client.get(f"{_OVERVIEW_URL}?month=2026-05").json()
-    assert body["portfolio_value_paise"] == 0
-    assert body["net_worth_paise"] == 0
+    assert body["portfolio_value_paise"] == 100_000
+    assert body["net_worth_paise"] == 100_000
 
 
 def test_overview_income_expense_match_period_totals(

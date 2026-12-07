@@ -100,7 +100,7 @@ def test_refresh_fx_source_down_is_200_warning(
 
 def test_refresh_fx_requires_auth(unauth_client: TestClient) -> None:
     """The refresh is a global-reference write — it must reject an unauthenticated
-    caller with 401 (mirrors POST /instruments/refresh-navs). The Origin header the
+    caller with 401 (mirrors POST /prices/refresh). The Origin header the
     fixture sets clears the CSRF gate, so 401 is the auth layer, not CSRF (403)."""
     resp = unauth_client.post(_URL)
     assert resp.status_code == 401

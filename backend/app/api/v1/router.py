@@ -27,6 +27,7 @@ from app.api.v1 import (
     net_worth,
     peer_ledger,
     portfolio,
+    prices,
     rebalancing,
     rules,
     tax,
@@ -51,6 +52,7 @@ api_router.include_router(labels.router)
 api_router.include_router(net_worth.router)
 api_router.include_router(peer_ledger.router)
 api_router.include_router(portfolio.router)
+api_router.include_router(prices.router)
 api_router.include_router(rebalancing.router)
 api_router.include_router(rules.router)
 api_router.include_router(tax.router)

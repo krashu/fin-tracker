@@ -10,11 +10,13 @@ so production migrations target the same database the running app uses.
 
 from __future__ import annotations
 
+from datetime import time
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -84,8 +86,8 @@ class Settings(BaseSettings):
         default=UUID("00000000-0000-0000-0000-000000000001"),
         validation_alias="V1_USER_ID",
         description=(
-            "Fixed UUID for the seeded demo / v1 data-owner row (migration 0001 seeds "
-            "it, 0017 stamps the demo credentials on it). No longer read on the request "
+            "Fixed UUID for the seeded demo / v1 data-owner row (the baseline migration "
+            "seeds it with the demo credentials). No longer read on the request "
             "path — auth now resolves the user from the access-token cookie. Still the "
             "anchor for the lifespan boot-guard and the test fixtures, so don't drop it."
         ),
@@ -152,9 +154,9 @@ class Settings(BaseSettings):
         validation_alias="DEMO_LOGIN_ENABLED",
         description=(
             "Accept the source-published demo credentials (app.core.demo) at POST /auth/login. "
-            "OFF by default: the demo row is stamped onto the fixed-UUID user by migration 0017 "
+            "OFF by default: the baseline migration seeds the demo row as the fixed-UUID user "
             "on EVERY stack (SEED_DEMO_ON_STARTUP gates the demo dataset, not the demo account), "
-            "and on an upgraded or dev-seeded install that row owns the real data. Turn it on "
+            "and the password is public. Turn it on "
             "only where a public password is acceptable — a dev box on plain http. Necessary "
             "but not sufficient: see :attr:`demo_login_permitted`. A hosted demo uses "
             "GUEST_SANDBOX_ENABLED instead."
@@ -300,32 +302,61 @@ class Settings(BaseSettings):
         validation_alias="AMFI_NAVALL_URL",
         description=(
             "AMFI's daily all-schemes NAV file (PRD §F7 NAV snapshot). Public, no key. "
-            "Read by the refresh-navs endpoint and passed to nav_snapshot_service."
+            "Read by the price sync's mutual-fund source (ADR-0022)."
+        ),
+    )
+    amfi_navall_fallback_url: str = Field(
+        default="https://www.amfiindia.com/spages/NAVAll.txt",
+        validation_alias="AMFI_NAVALL_FALLBACK_URL",
+        description=(
+            "Second AMFI host for the same NAVAll file, tried when amfi_navall_url fails "
+            "(ADR-0022). Public, no key."
+        ),
+    )
+    price_user_agent: str = Field(
+        default=(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/126.0 Safari/537.36"
+        ),
+        validation_alias="PRICE_USER_AGENT",
+        description=(
+            "User-Agent header the price feed clients (AMFI, mfapi, Yahoo) send. A browser "
+            "string, because some hosts refuse an unknown client (ADR-0022)."
+        ),
+    )
+    price_refresh_overlap_days: int = Field(
+        default=5,
+        ge=0,
+        validation_alias="PRICE_REFRESH_OVERLAP_DAYS",
+        description=(
+            "Days before a key's newest stored close that a refresh fetch re-reads, so a "
+            "late correction from the source replaces the stored price (ADR-0022)."
         ),
     )
     yahoo_quote_base_url: str = Field(
         default="https://query1.finance.yahoo.com/v8/finance/chart",
         validation_alias="YAHOO_QUOTE_BASE_URL",
         description=(
-            "Yahoo Finance v8 chart base URL for Indian-equity quotes (PRD §F7). The "
-            "snapshot appends '/<symbol>.NS' (NSE) or '.BO' (BSE). Public, no key."
+            "Yahoo Finance v8 chart base URL for exchange-traded closes (PRD §F7). The "
+            "price sync appends '/<symbol>', where the symbol is '<ticker>.NS' (NSE), "
+            "'<ticker>.BO' (BSE) or a US ticker. Public, no key."
         ),
     )
-    nav_fetch_timeout_secs: float = Field(
+    price_fetch_timeout_secs: float = Field(
         default=5.0,
-        validation_alias="NAV_FETCH_TIMEOUT_SECS",
+        validation_alias=AliasChoices("PRICE_FETCH_TIMEOUT_SECS", "NAV_FETCH_TIMEOUT_SECS"),
         description=(
-            "Per-request HTTP timeout for the NAV/price snapshot. Tight on purpose: a "
-            "slow symbol becomes a fetch-error (skipped) rather than a multi-minute hang."
+            "Per-request HTTP timeout for the price sync. Tight on purpose: a slow symbol "
+            "becomes a fetch error (skipped) rather than a multi-minute hang. The old "
+            "NAV_FETCH_TIMEOUT_SECS name is still read so an existing .env keeps working."
         ),
     )
     mfapi_base_url: str = Field(
         default="https://api.mfapi.in/mf",
         validation_alias="MFAPI_BASE_URL",
         description=(
-            "mfapi.in base URL for mutual-fund NAV *history* (PRD §F8 view 5 benchmark "
-            "backfill). Public, no key. benchmark_service appends '/<scheme_code>'. "
-            "Seed-time only — never on the GET /portfolio/performance hot path."
+            "mfapi.in base URL for mutual-fund NAV *history* (ADR-0022 price sync). Public, "
+            "no key. The provider appends '/<scheme_code>'. Sync only — never on a GET path."
         ),
     )
     frankfurter_base_url: str = Field(
@@ -334,8 +365,9 @@ class Settings(BaseSettings):
         description=(
             "Frankfurter base URL for USD→INR FX rates (PRD §F7 FX layer). Public, no key; "
             "exchangerate.host is the documented drop-in fallback (swap the URL, no code change). "
-            "fx_service queries /rate/USD/INR or /rates series. Seed-time backfill "
-            "only — the holdings/portfolio/ingest reads touch only the cached fx_rates rows."
+            "fx_service queries /rate/USD/INR or /rates series. Fetched by the price sync on "
+            "every run, and by a write route that stamps a USD trade whose dates are missing; "
+            "the holdings/portfolio/ingest reads touch only the cached fx_rates rows."
         ),
     )
     fx_fetch_timeout_secs: float = Field(
@@ -349,28 +381,31 @@ class Settings(BaseSettings):
     nav_auto_refresh_enabled: bool = Field(
         default=True,
         validation_alias="NAV_AUTO_REFRESH_ENABLED",
-        description="Enable periodic background refresh of active instruments' NAVs/prices.",
+        description=(
+            "Only read when PRICE_REFRESH_MODE is unset: false maps it to manual, true to auto."
+        ),
     )
-    nav_auto_refresh_interval_minutes: int = Field(
-        default=60,
-        validation_alias="NAV_AUTO_REFRESH_INTERVAL_MINUTES",
-        description="Interval in minutes between periodic automated NAV background refreshes.",
+    price_refresh_mode: Literal["auto", "manual", "off"] | None = Field(
+        default=None,
+        validation_alias="PRICE_REFRESH_MODE",
+        description=(
+            "Price sync mode (ADR-0022 rule 14). auto: boot catch-up, the daily slot, nudges "
+            "after a commit that adds a key. manual: only POST /prices/refresh. off: never. "
+            "Unset falls back to NAV_AUTO_REFRESH_ENABLED (see effective_price_refresh_mode)."
+        ),
     )
-    nav_quote_ttl_hours: int = Field(
-        default=4,
-        validation_alias="NAV_QUOTE_TTL_HOURS",
-        description="TTL in hours for cached equity quotes to avoid redundant upstream requests.",
+    price_refresh_at: time = Field(
+        default=time(10, 30),
+        validation_alias="PRICE_REFRESH_AT",
+        description="Daily price sync slot, as an IST wall-clock time (HH:MM).",
     )
-    nav_circuit_breaker_hours: int = Field(
-        default=2,
-        validation_alias="NAV_CIRCUIT_BREAKER_HOURS",
-        description="Cooldown duration in hours when upstream returns 429/403.",
-    )
-    nav_cooldown_minutes: int = Field(
-        default=5,
-        validation_alias="NAV_COOLDOWN_MINUTES",
-        description="Debounce cooldown in minutes for manual UI refresh requests.",
-    )
+
+    @property
+    def effective_price_refresh_mode(self) -> Literal["auto", "manual", "off"]:
+        """``PRICE_REFRESH_MODE`` when set, else ``auto`` or ``manual`` by the legacy flag."""
+        if self.price_refresh_mode is not None:
+            return self.price_refresh_mode
+        return "auto" if self.nav_auto_refresh_enabled else "manual"
 
     @property
     def cors_origins(self) -> list[str]:

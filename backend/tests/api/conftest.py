@@ -15,7 +15,7 @@ fires via the session-scoped autouse fixture in :mod:`tests.conftest`.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from functools import cache
 
@@ -25,6 +25,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.api.deps import get_fx_fetcher
 from app.core import clock, rate_limit
 from app.core.config import get_settings
 from app.core.db import get_db, make_engine
@@ -32,13 +33,19 @@ from app.core.demo import DEMO_EMAIL, DEMO_PASSWORD
 from app.core.security import ACCESS_COOKIE_NAME, create_access_token, hash_password
 from app.main import app
 from app.models import Account, Category, Instrument, User
-from app.services.nav_snapshot_service import as_valuation_stamp
+from app.services.fx_service import FxRefreshResult
 from tests.aware_guard import install_aware_write_guard
 from tests.string_length_guard import install_string_length_guard
 
 # Any allowed CORS origin — set as a default header on test clients so the
 # fail-closed CSRF Origin check (OriginCSRFMiddleware) lets mutations through.
 _TEST_ORIGIN = "http://localhost:3000"
+
+
+def _offline_fx_fetcher(session: Session, start: date, end: date) -> FxRefreshResult:
+    """The default ``get_fx_fetcher`` override: requests nothing and reports success, so a USD
+    write stamps from the rows a test seeded. A test of the fetch overrides it again."""
+    return FxRefreshResult()
 
 
 @pytest.fixture(autouse=True)
@@ -136,7 +143,7 @@ def seeded_user(session: Session) -> User:
 
 @pytest.fixture
 def seeded_categories(session: Session, seeded_user: User) -> list[Category]:
-    """The set of categories seeded by migration 0003."""
+    """The original flat default categories, before the two-level taxonomy."""
     spend_names = (
         "Food",
         "Groceries",
@@ -227,7 +234,7 @@ def instrument(session: Session, seeded_user: User) -> Instrument:
         currency="INR",
         exchange="MFCentral",
         current_nav=Decimal("150"),
-        nav_updated_at=as_valuation_stamp(clock.today() - timedelta(days=5)),
+        nav_updated_at=clock.as_valuation_stamp(clock.today() - timedelta(days=5)),
     )
     session.add(inst)
     session.commit()
@@ -259,6 +266,8 @@ def unauth_client(
             s.close()
 
     app.dependency_overrides[get_db] = _override_get_db
+    # No test reaches frankfurter: a USD write would otherwise fetch (ADR-0022 rule 6).
+    app.dependency_overrides[get_fx_fetcher] = lambda: _offline_fx_fetcher
     # Patches the imported name, not the source. Lifespan resolves `SessionLocal`
     # via app.main's namespace, where `from app.core.db import` copied the binding.
     monkeypatch.setattr("app.main.SessionLocal", session_factory)
@@ -268,6 +277,7 @@ def unauth_client(
             yield c
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_fx_fetcher, None)
 
 
 @pytest.fixture

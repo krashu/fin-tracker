@@ -7,16 +7,19 @@
  * unrealized P&L per instrument. Rendered as received — no client recompute.
  *
  * Two derived columns are added client-side:
- *   • %Alloc — this holding's current value over the priced-holdings total
- *     (NAV-bearing only, per the cross-part null-NAV rule). Both sides use the
+ *   • %Alloc — this holding's current value over the valued-holdings total
+ *     (a holding PriceBook could not value has a null value and adds nothing). Both sides use the
  *     INR rollup (`current_value_inr_paise`), never native paise — an INR and a
  *     USD holding must not be summed 1:1 (the cent↔paise bug).
  *   • XIRR — money-weighted return from GET /portfolio/summary, merged by
- *     instrument_id. "—" until that query resolves, or when unsolvable / null-NAV.
+ *     instrument_id. "—" until that query resolves, or when unsolvable / unvalued.
  *
  * Current value carries the age of the price behind it (`nav_staleness_days`, computed
  * server-side), amber past `STALENESS_WARN_DAYS`. Without it the table showed a number
  * off a 90-day-old hand-typed NAV exactly as confidently as one refreshed this morning.
+ * A holding valued at its last trade price has no age (the server sends null), so it
+ * carries "at trade price · <date>" instead: it is inside the totals, but it is not a
+ * market price and must not read like one.
  *
  * Per-row money columns stay in the instrument's own currency (₹ / $) via
  * `formatMoney(x, currency)` — only the cross-row %Alloc aggregation rolls up to INR.
@@ -31,6 +34,7 @@ import {
   type HoldingXirr,
 } from "@/lib/api/client";
 import {
+  formatDateWithYear,
   formatDecimalMoney,
   formatMoney,
   formatPercent,
@@ -75,10 +79,9 @@ export function HoldingsTable({
   const isPending = externalLoading ?? query.status === "pending";
   const hasError = externalError ?? query.status === "error";
   const rows = externalHoldings ?? query.data?.holdings ?? [];
-  // %Alloc denominator: total current value across PRICED holdings, in INR
-  // (null-NAV — and USD holdings with no cached FX rate — contribute neither
-  // value nor a denominator share). INR rollup, never native, so mixed-currency
-  // shares are comparable.
+  // %Alloc denominator: total current value across VALUED holdings, in INR (a holding
+  // PriceBook could not value has a null value and contributes neither value nor a
+  // denominator share). INR rollup, never native, so mixed-currency shares are comparable.
   const pricedTotal = rows.reduce(
     (s, h) => s + (h.current_value_inr_paise ?? 0),
     0,
@@ -182,8 +185,8 @@ function HoldingRow({
   const fxSign = fxPnl == null ? "" : fxPnl > 0 ? "+" : fxPnl < 0 ? "−" : "";
 
   // %Alloc uses the INR rollup for this row and the denominator alike (never
-  // native — see file docstring). "—" when the priced total is 0 (all-null-NAV /
-  // empty) or this row is itself unpriced / FX-unavailable; never divide by zero.
+  // native — see file docstring). "—" when the valued total is 0 (nothing valued /
+  // empty) or this row is itself unvalued; never divide by zero.
   const cvInr = holding.current_value_inr_paise;
   const allocPct =
     pricedTotal > 0 && cvInr != null ? cvInr / pricedTotal : null;
@@ -193,9 +196,11 @@ function HoldingRow({
   // local time) — the only job here is the threshold comparison.
   const age = holding.nav_staleness_days;
   const stale = age != null && age >= STALENESS_WARN_DAYS;
-  // For these classes refresh-navs has no source and returns `skipped`, so "refresh
-  // prices" is unactionable advice — the user is the price source.
-  const manuallyPriced = !holding.supports_price_feed;
+  // Where the price sync has no source (a class without a feed) or is told to leave the
+  // instrument alone (manual mode), "refresh prices" is unactionable advice — the user
+  // is the price source.
+  const manuallyPriced =
+    holding.pricing_mode === "manual" || !holding.supports_price_feed;
 
   // Return rate (XIRR or HPR) and return type
   const isZeroCost = holding.invested_native_paise === 0;
@@ -279,13 +284,23 @@ function HoldingRow({
               )}
               title={
                 stale
-                  ? `This price is ${age} days old. ${manuallyPriced ? "This asset class has no price source — update it yourself." : "Refresh prices to update it."}`
+                  ? `This price is ${age} days old. ${manuallyPriced ? "The price sync does not update this one — update it yourself." : "Refresh prices to update it."}`
                   : undefined
               }
             >
               {age === 0 ? "priced today" : `${age}d old`}
             </span>
           )}
+          {holding.price_source === "trade" ? (
+            <span
+              className="text-[11px] leading-none text-amber-600 dark:text-amber-500"
+              title="No market or manual price: valued at the last price you traded at."
+            >
+              {holding.price_as_of
+                ? `at trade price · ${formatDateWithYear(holding.price_as_of)}`
+                : "at trade price"}
+            </span>
+          ) : null}
         </div>
       </Td>
       <Td align="right" borderClass={border}>

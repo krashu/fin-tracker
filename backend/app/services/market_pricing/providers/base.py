@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import ssl
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date
 from email.utils import parsedate_to_datetime
 from fractions import Fraction
-from typing import Protocol
+from typing import Literal, Protocol
 
 import httpx
 
+from app.core import clock
+from app.core.config import Settings
+from app.models.market_pricing import PriceErrorCategoryStr
+
 
 class ProviderError(Exception):
-    """Any upstream failure."""
+    """Any upstream failure. ``category`` is what ADR-0022 rule 17 stores and shows for it."""
+
+    category: PriceErrorCategoryStr = "upstream"
 
 
 class RateLimited(ProviderError):
     """The host is throttling or blocking us (HTTP 429/403). Pause the whole host."""
+
+    category: PriceErrorCategoryStr = "rate_limited"
 
     def __init__(self, message: str, retry_after_s: float | None = None) -> None:
         super().__init__(message)
@@ -26,13 +35,19 @@ class RateLimited(ProviderError):
 class InstrumentNotFound(ProviderError):
     """The host answered, and it does not know this symbol."""
 
+    category: PriceErrorCategoryStr = "not_found"
+
 
 class TransientUpstreamError(ProviderError):
-    """Timeouts, 5xx, malformed payloads. ``network=True`` means we never got a reply."""
+    """Timeouts, 5xx, malformed payloads. ``category`` says whether we got a reply at all."""
 
-    def __init__(self, message: str, network: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        category: Literal["network", "tls", "upstream"] = "upstream",
+    ) -> None:
         super().__init__(message)
-        self.network = network
+        self.category: PriceErrorCategoryStr = category
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +98,32 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
-    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+    return max(0.0, (when - clock.utcnow()).total_seconds())
+
+
+def price_client(settings: Settings) -> httpx.Client:
+    """The one HTTP client for every price feed.
+
+    ``verify`` is left at its default so httpx honours ``SSL_CERT_FILE`` behind a corporate
+    TLS proxy (``frontend/certs/README.md``).
+    """
+    return httpx.Client(
+        headers={"User-Agent": settings.price_user_agent},
+        timeout=settings.price_fetch_timeout_secs,
+        follow_redirects=True,
+    )
+
+
+def _is_tls_failure(exc: BaseException) -> bool:
+    """Whether an ``ssl.SSLError`` (certificate failures included) sits in the exception chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, ssl.SSLError):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def http_get(
@@ -97,9 +137,13 @@ def http_get(
     try:
         response = client.get(url, params=params)
     except httpx.TimeoutException as exc:
-        raise TransientUpstreamError(f"timeout: {url}", network=True) from exc
+        raise TransientUpstreamError(f"timeout: {url}", category="network") from exc
     except httpx.TransportError as exc:
-        raise TransientUpstreamError(f"network error: {exc}", network=True) from exc
+        if _is_tls_failure(exc):
+            raise TransientUpstreamError(f"TLS failure: {url}", category="tls") from exc
+        raise TransientUpstreamError(f"network error: {exc}", category="network") from exc
+    except httpx.RequestError as exc:  # redirect loops, undecodable bodies
+        raise TransientUpstreamError(f"network error: {exc}", category="network") from exc
 
     status = response.status_code
     if status in blocked_statuses:
@@ -111,13 +155,3 @@ def http_get(
     if status >= 400:
         raise ProviderError(f"HTTP {status} from {url}")
     return response
-
-
-def json_body(response: httpx.Response) -> dict:
-    try:
-        body = response.json()
-    except ValueError as exc:
-        raise TransientUpstreamError(f"non-JSON reply from {response.request.url}") from exc
-    if not isinstance(body, dict):
-        raise TransientUpstreamError(f"unexpected JSON shape from {response.request.url}")
-    return body

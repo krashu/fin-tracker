@@ -1,42 +1,29 @@
-"""Writes: instruments, tracking, price upserts, coverage bookkeeping."""
+"""Writes: instruments, price upserts, fetch bookkeeping (ADR-0022).
+
+Nothing here commits; the caller commits per key.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
-from datetime import date, datetime
+from collections.abc import Collection, Iterable, Sequence
+from datetime import date
 from itertools import batched
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, select
+from sqlalchemy import CursorResult, func, select
 from sqlalchemy.orm import Session
 
 from app.models.market_pricing import (
-    COVERAGE_DEAD,
-    COVERAGE_ERROR,
-    COVERAGE_NOT_FOUND,
-    COVERAGE_OK,
-    COVERAGE_PENDING,
-    JOB_BACKFILL,
     MarketCorporateAction,
     MarketInstrument,
-    MarketInstrumentPin,
-    MarketPriceCoverage,
     MarketPriceHistory,
+    PriceErrorCategoryStr,
 )
 
-from . import jobs
 from .providers.base import FetchResult, PricePoint, SplitEvent
 from .symbols import resolve_price_key
-from .util import utcnow
 
-
-@dataclass(frozen=True, slots=True)
-class TrackRequest:
-    price_key: str
-    first_trade_date: date | None = None
-    amfi_code: str | None = None  # skips the ISIN lookup for mutual funds
-    weight: float | None = None  # e.g. current holding value; bigger is fetched first
+_ERROR_MAX_CHARS = 500
 
 
 def get_instrument(session: Session, price_key: str) -> MarketInstrument | None:
@@ -49,10 +36,12 @@ def get_instrument(session: Session, price_key: str) -> MarketInstrument | None:
     ).first()
 
 
-def ensure_instrument(
-    session: Session, price_key: str, *, amfi_code: str | None = None
-) -> MarketInstrument:
-    """Fetch or create the instrument (and its empty coverage row)."""
+def ensure_instrument(session: Session, price_key: str) -> MarketInstrument:
+    """Fetch or create the instrument.
+
+    The row is shared by every tenant, so it takes only what the price key itself says. A scheme
+    code comes from the AMFI file (the sync), never from a field a user typed.
+    """
     resolved = resolve_price_key(price_key)
     instrument = session.scalars(
         select(MarketInstrument).where(MarketInstrument.price_key == resolved.price_key)
@@ -64,88 +53,22 @@ def ensure_instrument(
             currency=resolved.currency,
             source=resolved.source,
             provider_symbol=resolved.provider_symbol,
-            created_at=utcnow(),
         )
-        instrument.coverage = MarketPriceCoverage(status=COVERAGE_PENDING)
         session.add(instrument)
         session.flush()
-    if amfi_code and instrument.asset_class == "mf" and not instrument.provider_symbol:
-        instrument.provider_symbol = str(amfi_code).strip()
     return instrument
 
 
-def needs_backfill(coverage: MarketPriceCoverage, first_trade_date: date | None = None) -> bool:
-    """Should a full-history fetch be queued for this instrument?"""
-    if coverage.status in (COVERAGE_NOT_FOUND, COVERAGE_DEAD):
-        return False  # upstream has nothing (more) to give; retry is manual
-    if coverage.covered_from is None:
-        return True
-    return (
-        first_trade_date is not None
-        and first_trade_date < coverage.covered_from
-        and not coverage.inception_reached
-    )
-
-
-def track(
-    session: Session,
-    requests: Iterable[TrackRequest | str],
-    *,
-    base_priority: int = jobs.PRIORITY_IMPORT,
-    now: datetime | None = None,
-) -> list[MarketInstrument]:
-    """Register instruments and queue backfills for whatever is not cached yet.
-
-    Safe to call on every import and every edit: it never touches the network,
-    and re-tracking an instrument that is already covered is a no-op.
-    """
-    reqs = [TrackRequest(r) if isinstance(r, str) else r for r in requests]
-    weighted = sorted(
-        (i for i, r in enumerate(reqs) if r.weight is not None),
-        key=lambda i: -(reqs[i].weight or 0.0),
-    )
-    boost = {index: 1 + max(0, 48 - position) for position, index in enumerate(weighted)}
-
-    instruments: list[MarketInstrument] = []
-    for index, req in enumerate(reqs):
-        instrument = ensure_instrument(session, req.price_key, amfi_code=req.amfi_code)
-        instrument.unreferenced_since = None
-        if not instrument.upstream_dead and needs_backfill(
-            instrument.coverage, req.first_trade_date
-        ):
-            jobs.enqueue(
-                session,
-                instrument,
-                kind=JOB_BACKFILL,
-                priority=base_priority + boost.get(index, 0),
-                now=now,
-            )
-        instruments.append(instrument)
-    return instruments
-
-
-def pin(session: Session, price_key: str, reason: str = "benchmark") -> MarketInstrument:
-    """Keep an instrument (benchmark index, FX pair) regardless of holdings."""
-    instrument = track(session, [price_key])[0]
-    if session.get(MarketInstrumentPin, (instrument.id, reason)) is None:
-        session.add(MarketInstrumentPin(instrument_id=instrument.id, reason=reason))
-        session.flush()
-    return instrument
-
-
-def unpin(session: Session, price_key: str, reason: str | None = None) -> int:
-    instrument = get_instrument(session, price_key)
-    if instrument is None:
-        return 0
-    stmt = delete(MarketInstrumentPin).where(MarketInstrumentPin.instrument_id == instrument.id)
-    if reason is not None:
-        stmt = stmt.where(MarketInstrumentPin.reason == reason)
-    res = cast("CursorResult[Any]", session.execute(stmt))
-    return res.rowcount or 0
-
-
-def pinned_ids(session: Session) -> set[int]:
-    return set(session.scalars(select(MarketInstrumentPin.instrument_id)).all())
+def latest_dates(session: Session, instrument_ids: Collection[int]) -> dict[int, date]:
+    """The newest ``nav_date`` per instrument, in one query. Ids with no rows are absent."""
+    if not instrument_ids:
+        return {}
+    rows = session.execute(
+        select(MarketPriceHistory.instrument_id, func.max(MarketPriceHistory.nav_date))
+        .where(MarketPriceHistory.instrument_id.in_(instrument_ids))
+        .group_by(MarketPriceHistory.instrument_id)
+    ).all()
+    return {instrument_id: latest for instrument_id, latest in rows}
 
 
 def _dialect_insert(session: Session) -> Any:
@@ -222,95 +145,45 @@ def record_splits(
     return added
 
 
-def apply_fetch_result(
-    session: Session,
-    instrument: MarketInstrument,
-    result: FetchResult,
-    *,
-    full_history: bool,
-    now: datetime | None = None,
-) -> int:
-    """Persist a successful fetch and update coverage. Returns rows written."""
-    now = now or utcnow()
+def apply_fetch_result(session: Session, instrument: MarketInstrument, result: FetchResult) -> int:
+    """Persist a successful fetch and clear the key's error state. Returns rows written.
+
+    Any success revives a key that was marked dead.
+    """
     written = upsert_prices(session, instrument.id, result.points)
     record_splits(session, instrument.id, result.splits, instrument.source)
     if result.currency and result.currency != instrument.currency:
         instrument.currency = result.currency  # trust the exchange over our guess
-
-    coverage = instrument.coverage
-    if result.points:
-        first, last = result.points[0].day, result.points[-1].day
-        coverage.covered_from = min(coverage.covered_from or first, first)
-        coverage.covered_to = max(coverage.covered_to or last, last)
-    if full_history:
-        coverage.inception_reached = True
-    if coverage.covered_to is not None:
-        coverage.status = COVERAGE_OK
-        instrument.upstream_dead = False
-    coverage.last_attempt_at = now
-    coverage.last_success_at = now
-    coverage.consecutive_failures = 0
-    coverage.last_error = None
+    instrument.not_found_count = 0
+    instrument.upstream_dead = False
+    instrument.last_error_category = None
+    instrument.last_error = None
     return written
 
 
-def record_point(
-    session: Session,
-    instrument: MarketInstrument,
-    point: PricePoint,
-    *,
-    now: datetime | None = None,
-) -> int:
+def record_point(session: Session, instrument: MarketInstrument, point: PricePoint) -> int:
     """Persist a single fresh observation (the AMFI bulk path)."""
-    return apply_fetch_result(
-        session, instrument, FetchResult(points=[point]), full_history=False, now=now
-    )
+    return apply_fetch_result(session, instrument, FetchResult(points=[point]))
 
 
 def mark_not_found(
-    session: Session,
-    instrument: MarketInstrument,
-    error: str,
-    *,
-    dead_after: int = 3,
-    now: datetime | None = None,
+    session: Session, instrument: MarketInstrument, error: str, *, dead_after: int = 3
 ) -> bool:
-    """Upstream does not know the symbol. Returns True if it is now flagged dead."""
-    coverage = instrument.coverage
-    coverage.last_attempt_at = now or utcnow()
-    coverage.last_error = error[:500]
-    if coverage.covered_to is None:
-        coverage.status = COVERAGE_NOT_FOUND
-        return False
-    coverage.consecutive_failures += 1
-    if coverage.consecutive_failures >= dead_after:
+    """The source does not know the symbol. Returns True if this answer made the key dead."""
+    instrument.not_found_count += 1
+    instrument.last_error_category = "not_found"
+    instrument.last_error = error[:_ERROR_MAX_CHARS]
+    if instrument.not_found_count >= dead_after and not instrument.upstream_dead:
         instrument.upstream_dead = True
-        coverage.status = COVERAGE_DEAD
         return True
     return False
 
 
-def revive(
-    session: Session, price_key: str, *, now: datetime | None = None
-) -> MarketInstrument | None:
-    """Clear a not_found/dead verdict and queue a fresh full fetch."""
-    instrument = get_instrument(session, price_key)
-    if instrument is None:
-        return None
-    coverage = instrument.coverage
-    instrument.upstream_dead = False
-    coverage.consecutive_failures = 0
-    coverage.status = COVERAGE_OK if coverage.covered_to is not None else COVERAGE_PENDING
-    jobs.enqueue(session, instrument, kind=JOB_BACKFILL, priority=jobs.PRIORITY_IMPORT, now=now)
-    return instrument
-
-
 def mark_error(
-    session: Session, instrument: MarketInstrument, error: str, *, now: datetime | None = None
+    session: Session,
+    instrument: MarketInstrument,
+    category: PriceErrorCategoryStr,
+    error: str,
 ) -> None:
-    coverage = instrument.coverage
-    if coverage.covered_to is None:
-        coverage.status = COVERAGE_ERROR
-    coverage.consecutive_failures += 1
-    coverage.last_attempt_at = now or utcnow()
-    coverage.last_error = error[:500]
+    instrument.last_error_category = category
+    instrument.last_error = error[:_ERROR_MAX_CHARS]

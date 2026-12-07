@@ -56,10 +56,15 @@ export function HoldingsSummaryCards({
     0,
   );
 
-  const nullNavCount = holdings.filter((h) => h.current_nav == null).length;
-  // When every holding has no price/NAV, value is ₹0/$0 by rule;
+  // A trade-priced holding is valued (at its last trade price) and inside the totals;
+  // only a holding with no price source at all is unvalued and contributes nothing.
+  const tradePricedCount = holdings.filter(
+    (h) => h.price_source === "trade",
+  ).length;
+  const unvaluedCount = holdings.filter((h) => h.price_source == null).length;
+  // When every holding is unvalued, value is ₹0/$0 by rule;
   // suppressing a misleading -100% loss matches portfolio-summary.tsx.
-  const allUnpriced = holdings.length > 0 && nullNavCount === holdings.length;
+  const allUnpriced = holdings.length > 0 && unvaluedCount === holdings.length;
 
   // Percentage return
   const activeInvested = isUsd ? investedNative : investedInr;
@@ -100,16 +105,23 @@ export function HoldingsSummaryCards({
               ≈ <Sensitive>{formatMoney(currentValueInr, "INR")}</Sensitive>
             </span>
           ) : null}
-          {nullNavCount > 0 ? (
+          {tradePricedCount > 0 ? (
             <span>
               {isUsd && !isLoading ? "· " : ""}
-              {nullNavCount} unpriced ({isUsd ? "$0" : "₹0"})
+              {tradePricedCount} at last trade price
             </span>
-          ) : (
+          ) : null}
+          {unvaluedCount > 0 ? (
+            <span>
+              {(isUsd && !isLoading) || tradePricedCount > 0 ? "· " : ""}
+              {unvaluedCount} unpriced ({isUsd ? "$0" : "₹0"})
+            </span>
+          ) : null}
+          {tradePricedCount === 0 && unvaluedCount === 0 ? (
             <span>
               {holdings.length} holding{holdings.length === 1 ? "" : "s"}
             </span>
-          )}
+          ) : null}
         </div>
       </div>
 

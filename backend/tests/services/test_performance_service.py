@@ -1,13 +1,12 @@
 """Service tests for the portfolio-vs-benchmark scalar alpha (PRD §F8 view 5).
 
-The load-bearing money math. ``benchmark_nav`` is hand-seeded directly (NOT via the
-mfapi refresh) so the golden-number assertion is independent of fixture drift. Covers:
+The load-bearing money math. The benchmark closes are hand-seeded into the price store (NOT
+via the price sync) so the golden-number assertion is independent of fixture drift. Covers:
 the golden 1-year counterfactual (alpha within 0.1%, PRD §Verification §4); forward
 pricing on a gap date; the sign trap (buy adds units, sell removes); cache-stale clamp;
 pre-inception clamp + partial; as_of-before-inception; no benchmark data; no portfolio
 cashflows; the net-negative-units guard; staleness flagged-not-suppressed; multi-asset;
-a hand-priced holding reporting its real valuation age; the held-set vs whole-catalogue
-staleness numbers differing on purpose, under two names; and the Friday→Monday /
+a hand-priced holding reporting its real valuation age; and the Friday→Monday /
 Friday→Tuesday calendar arithmetic behind ``STALENESS_WARN_DAYS``.
 """
 
@@ -17,13 +16,12 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core import clock
 from app.models import (
     Benchmark,
-    BenchmarkNav,
     FxRateQuote,
     Instrument,
     InvestmentAccount,
@@ -33,7 +31,7 @@ from app.models import (
 from app.models.instrument import AssetClassStr
 from app.models.investment_transaction import InvestmentTxnTypeStr
 from app.schemas.performance import STALENESS_WARN_DAYS
-from app.services.nav_snapshot_service import as_valuation_stamp, refresh_navs
+from app.services.market_pricing import PricePoint, ensure_instrument, to_micros, upsert_prices
 from app.services.performance_service import compute_portfolio_performance
 
 _BUY_ON = date(2025, 6, 19)
@@ -57,7 +55,10 @@ def _instrument(
         currency="INR",
         exchange="MFCentral",
         current_nav=current_nav,
-        nav_updated_at=nav_updated_at,
+        # A hand-set NAV is a manual valuation only from its own date (ADR-0022 rule 4).
+        nav_updated_at=nav_updated_at
+        if nav_updated_at is not None or current_nav is None
+        else datetime(2025, 1, 1),
     )
     session.add(inst)
     session.flush()
@@ -119,7 +120,11 @@ def _benchmark(session: Session, *, amfi_code: str = "100", name: str = "Nifty 5
 
 
 def _nav(session: Session, benchmark_id: int, on: date, nav: str) -> None:
-    session.add(BenchmarkNav(benchmark_id=benchmark_id, nav_date=on, nav=Decimal(nav)))
+    """Store one close of the benchmark's ``AMFI:<code>`` key, as the price sync would."""
+    benchmark = session.get(Benchmark, benchmark_id)
+    assert benchmark is not None
+    market = ensure_instrument(session, f"AMFI:{benchmark.amfi_code}")
+    upsert_prices(session, market.id, [PricePoint(on, to_micros(Decimal(nav)))])
     session.flush()
 
 
@@ -441,22 +446,89 @@ def test_staleness_flagged_but_alpha_computed(session: Session, user: User) -> N
     assert perf.alpha is not None  # shown, not suppressed
 
 
+def test_staleness_is_the_age_of_the_books_price_date(session: Session, user: User) -> None:
+    """The age comes from where PriceBook found the price, not from the stored NAV stamp.
+
+    One fund holds a 40-day-old manual NAV but has a close 3 days old, so the book prices it
+    from the close (age 3). Another is priced from a manual valuation 7 days old. A third is
+    trade-priced and has no age. The oldest of the aged ones is 7.
+    """
+    closed = _instrument(
+        session,
+        user.id,
+        symbol="INF879O01027",
+        current_nav=Decimal("150"),
+        nav_updated_at=datetime(2026, 5, 10),
+    )
+    manual = _instrument(
+        session,
+        user.id,
+        symbol="INF002",
+        current_nav=Decimal("150"),
+        nav_updated_at=datetime(2026, 6, 12),
+    )
+    traded = _instrument(session, user.id, symbol="INF003", current_nav=None)
+    for inst in (closed, manual, traded):
+        _txn(
+            session,
+            user.id,
+            inst.id,
+            txn_type="buy",
+            units=Decimal("10"),
+            amount_paise=100_000,
+            price=Decimal("100"),
+            on=_BUY_ON,
+        )
+    market = ensure_instrument(session, "INF879O01027")
+    upsert_prices(session, market.id, [PricePoint(date(2026, 6, 16), 160_0000)])
+    b = _benchmark(session)
+    _nav(session, b.id, _BUY_ON, "100")
+    _nav(session, b.id, _AS_OF, "200")
+
+    perf = compute_portfolio_performance(session, user_id=user.id, benchmark_id=b.id, as_of=_AS_OF)
+
+    assert perf.nav_staleness_days == 7  # the manual one; the closed fund is 3, the traded none
+    assert perf.trade_priced_count == 1
+
+
+def test_a_portfolio_of_trade_prices_has_no_staleness(session: Session, user: User) -> None:
+    inst = _instrument(session, user.id, current_nav=None)
+    _txn(
+        session,
+        user.id,
+        inst.id,
+        txn_type="buy",
+        units=Decimal("10"),
+        amount_paise=100_000,
+        price=Decimal("100"),
+        on=_BUY_ON,
+    )
+    b = _benchmark(session)
+    _nav(session, b.id, _BUY_ON, "100")
+    _nav(session, b.id, _AS_OF, "200")
+
+    perf = compute_portfolio_performance(session, user_id=user.id, benchmark_id=b.id, as_of=_AS_OF)
+
+    assert perf.nav_staleness_days is None
+    assert perf.portfolio_value_paise == 100_000
+
+
 def test_hand_priced_holding_reports_its_real_valuation_age(session: Session, user: User) -> None:
     """PRD §Verification §4 (new bullet): an fd priced off a 90-day-old statement reads 90.
 
-    The asset class is the point, not decoration. ``refresh_navs`` classes ``fd`` as
-    ``skipped`` — there is no source — so this is a holding the sync button can never
-    correct. Before ``nav_as_of`` the manual write stamped the write instant, this number
-    was 0, and the page therefore showed no caveat for exactly the holdings whose price
-    only the user can refresh. Stamped through ``as_valuation_stamp`` so the encoding is
-    the route's, not a hand-rolled literal that could drift from it.
+    The asset class is the point, not decoration. An ``fd`` has no price feed, so this is a
+    holding the sync button can never correct. Before ``nav_as_of`` the manual write stamped
+    the write instant, this number was 0, and the page therefore showed no caveat for exactly
+    the holdings whose price only the user can refresh. Stamped through
+    ``clock.as_valuation_stamp`` so the encoding is the route's, not a hand-rolled literal
+    that could drift from it.
     """
     inst = _instrument(
         session,
         user.id,
         asset_class="fd",
         current_nav=Decimal("150"),
-        nav_updated_at=as_valuation_stamp(_AS_OF - timedelta(days=90)),
+        nav_updated_at=clock.as_valuation_stamp(_AS_OF - timedelta(days=90)),
     )
     _txn(
         session,
@@ -475,83 +547,6 @@ def test_hand_priced_holding_reports_its_real_valuation_age(session: Session, us
     perf = compute_portfolio_performance(session, user_id=user.id, benchmark_id=b.id, as_of=_AS_OF)
 
     assert perf.nav_staleness_days == 90
-
-
-def test_the_two_staleness_numbers_differ_and_are_named_apart(session: Session, user: User) -> None:
-    """B#49: one user, one instant, two correct answers — now under two names.
-
-    Both numbers used to be called ``nav_staleness_days`` and neither module referenced
-    the other, so ``GET /portfolio/performance`` and ``POST /instruments/refresh-navs``
-    could report 1 and 200 for the same data with both docstrings claiming the same
-    meaning. They fold the SAME expression (``holdings_service.max_staleness_days``) over
-    different populations: the held, NAV-bearing, FX-priceable set here; every active
-    priced instrument there, fully-exited positions included.
-
-    Both instruments are ``gold`` so ``refresh_navs`` has no source to call for either —
-    the transport asserts it is never touched, which also pins that a catalogue with no
-    auto-priceable rows makes no network call.
-    """
-    held = _instrument(
-        session,
-        user.id,
-        symbol="GOLDHELD",
-        asset_class="gold",
-        current_nav=Decimal("150"),
-        nav_updated_at=as_valuation_stamp(_AS_OF - timedelta(days=1)),
-    )
-    _txn(
-        session,
-        user.id,
-        held.id,
-        txn_type="buy",
-        units=Decimal("10"),
-        amount_paise=100_000,
-        price=Decimal("100"),
-        on=_BUY_ON,
-    )
-    # Bought and fully sold — no longer a holding, but still an ACTIVE instrument row, so
-    # its 200-day-old valuation ages forever in the catalogue and never in the portfolio.
-    exited = _instrument(
-        session,
-        user.id,
-        symbol="GOLDEXITED",
-        asset_class="gold",
-        current_nav=Decimal("90"),
-        nav_updated_at=as_valuation_stamp(_AS_OF - timedelta(days=200)),
-    )
-    for kind in ("buy", "sell"):
-        _txn(
-            session,
-            user.id,
-            exited.id,
-            txn_type=kind,  # ty: ignore[invalid-argument-type]
-            units=Decimal("5"),
-            amount_paise=50_000,
-            price=Decimal("100"),
-            on=_BUY_ON,
-        )
-    b = _benchmark(session)
-    _nav(session, b.id, _BUY_ON, "100")
-    _nav(session, b.id, _AS_OF, "200")
-
-    perf = compute_portfolio_performance(session, user_id=user.id, benchmark_id=b.id, as_of=_AS_OF)
-
-    def _no_network(request: httpx.Request) -> httpx.Response:  # pragma: no cover
-        raise AssertionError(f"no source should be fetched for gold-only holdings: {request.url}")
-
-    with httpx.Client(transport=httpx.MockTransport(_no_network)) as http:
-        refresh = refresh_navs(
-            session,
-            user_id=user.id,
-            client=http,
-            amfi_url="https://amfi.test/NAVAll.txt",
-            yahoo_base_url="https://yahoo.test/v8/finance/chart",
-            as_of=_AS_OF,
-        )
-
-    assert perf.nav_staleness_days == 1  # the held set
-    assert refresh.catalogue_staleness_days == 200  # the whole catalogue
-    assert refresh.skipped == 2  # neither is auto-priceable, so neither warning is actionable
 
 
 def test_a_friday_nav_is_three_days_old_on_monday_and_four_on_tuesday(
@@ -573,7 +568,10 @@ def test_a_friday_nav_is_three_days_old_on_monday_and_four_on_tuesday(
     """
     friday, monday, tuesday = date(2026, 6, 19), date(2026, 6, 22), date(2026, 6, 23)
     inst = _instrument(
-        session, user.id, current_nav=Decimal("150"), nav_updated_at=as_valuation_stamp(friday)
+        session,
+        user.id,
+        current_nav=Decimal("150"),
+        nav_updated_at=clock.as_valuation_stamp(friday),
     )
     _txn(
         session,
@@ -699,10 +697,31 @@ def test_usd_holding_alpha_computed_no_guard(session: Session, user: User) -> No
     assert perf.fx_staleness_days == 0
 
 
-def test_usd_holding_no_fx_rate_flagged_not_raised(session: Session, user: User) -> None:
-    """No fx_rates cached ⇒ the USD holding can't be priced in INR: excluded from the sourced
-    set (so no cashflows), flagged via fx_unavailable_count, and — critically — no exception."""
+def test_usd_holding_without_fx_rates_values_at_the_stamped_rate(
+    session: Session, user: User
+) -> None:
+    """No fx_rates cached: the book carries the trade's stamped rate (80), so the USD holding is
+    sourced and valued, not flagged unavailable, and nothing raises (ADR-0022 rule 5)."""
     _usd_holding(session, user.id)
+    b = _benchmark(session)
+    _nav(session, b.id, _BUY_ON, "100")
+    _nav(session, b.id, _AS_OF, "200")
+    session.flush()
+
+    perf = compute_portfolio_performance(session, user_id=user.id, benchmark_id=b.id, as_of=_AS_OF)
+
+    assert perf.fx_unavailable_count == 0
+    assert perf.portfolio_value_paise == 150_000 * 80
+    assert perf.portfolio_xirr is not None and abs(perf.portfolio_xirr - 0.5) < 0.001
+    assert perf.alpha is not None
+    assert perf.fx_staleness_days is None  # no cached rate to be stale
+
+
+def test_holding_the_book_cannot_value_is_flagged_not_raised(session: Session, user: User) -> None:
+    """Free units and no price anywhere: excluded from the sourced set (so no cashflows),
+    flagged via fx_unavailable_count, and no exception."""
+    inst = _instrument(session, user.id, current_nav=None)
+    _txn(session, user.id, inst.id, txn_type="bonus", units=Decimal("10"), amount_paise=0)
     b = _benchmark(session)
     _nav(session, b.id, _BUY_ON, "100")
     _nav(session, b.id, _AS_OF, "200")
@@ -713,7 +732,7 @@ def test_usd_holding_no_fx_rate_flagged_not_raised(session: Session, user: User)
     assert perf.fx_unavailable_count == 1
     assert perf.benchmark_unavailable_reason == "no_portfolio_cashflows"
     assert perf.alpha is None
-    assert perf.fx_staleness_days is None  # no sourced holding to compute against
+    assert perf.nav_staleness_days is None
 
 
 def test_short_duration_portfolio_suppresses_benchmark_alpha(session: Session, user: User) -> None:

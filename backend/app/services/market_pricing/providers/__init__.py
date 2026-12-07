@@ -1,6 +1,6 @@
 """Market price providers."""
 
-from .amfi import AmfiBulkClient, AmfiRecord, parse_navall
+from .amfi import AmfiBulkClient
 from .base import (
     FetchResult,
     InstrumentNotFound,
@@ -10,13 +10,13 @@ from .base import (
     RateLimited,
     SplitEvent,
     TransientUpstreamError,
+    price_client,
 )
 from .mfapi import MfApiProvider
 from .yahoo import YahooChartProvider
 
 __all__ = [
     "AmfiBulkClient",
-    "AmfiRecord",
     "FetchResult",
     "InstrumentNotFound",
     "MfApiProvider",
@@ -27,5 +27,5 @@ __all__ = [
     "SplitEvent",
     "TransientUpstreamError",
     "YahooChartProvider",
-    "parse_navall",
+    "price_client",
 ]

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from app.parsers import AmfiParseError, parse_navall
+from app.parsers import AmfiParseError, build_isin_index, parse_navall
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "amfi_navall"
 
@@ -85,6 +85,18 @@ def test_non_numeric_nav_skipped_with_warning() -> None:
     assert warnings == ["scheme 999999: non-numeric NAV"]
 
 
+@pytest.mark.parametrize("nav", ["0.0000", "-5.1000", "NaN", "Infinity"])
+def test_zero_negative_or_non_finite_nav_skipped_with_warning(nav: str) -> None:
+    rows, warnings = parse_navall(
+        _navall(
+            "120503;INF179KC1979;-;HDFC Index Fund;245.6789;20-Jun-2026",
+            f"999999;INF000000001;-;Bad NAV Fund;{nav};20-Jun-2026",
+        )
+    )
+    assert [r.scheme_code for r in rows] == ["120503"]
+    assert warnings == ["scheme 999999: NAV is not a positive number"]
+
+
 def test_unparseable_date_skipped_with_warning() -> None:
     rows, warnings = parse_navall(
         _navall(
@@ -132,3 +144,96 @@ def test_eight_column_amfi_layout() -> None:
 def test_empty_body_raises() -> None:
     with pytest.raises(AmfiParseError, match="no NAV rows"):
         parse_navall(f"{_HEADER}\n\nSome AMC Mutual Fund\n".encode())
+
+
+@pytest.mark.parametrize(
+    ("abbr", "month"),
+    [
+        ("Jan", 1),
+        ("Feb", 2),
+        ("Mar", 3),
+        ("Apr", 4),
+        ("May", 5),
+        ("Jun", 6),
+        ("Jul", 7),
+        ("Aug", 8),
+        ("Sep", 9),
+        ("Oct", 10),
+        ("Nov", 11),
+        ("Dec", 12),
+    ],
+)
+@pytest.mark.parametrize("case", [str, str.upper, str.lower])
+def test_every_month_abbreviation_parses_in_any_case(abbr: str, month: int, case) -> None:
+    rows, warnings = parse_navall(_navall(f"120503;INF179KC1979;-;Fund;10.0;07-{case(abbr)}-2026"))
+    assert warnings == []
+    assert rows[0].nav_date.month == month
+    assert rows[0].nav_date.day == 7
+
+
+def test_month_name_that_is_not_an_abbreviation_is_unparseable() -> None:
+    rows, warnings = parse_navall(
+        _navall(
+            "120503;INF179KC1979;-;Fund;10.0;07-Jun-2026",
+            "120504;INF179KC1980;-;Other;10.0;07-Xyz-2026",
+        )
+    )
+    assert [r.scheme_code for r in rows] == ["120503"]
+    assert warnings == ["scheme 120504: unparseable date"]
+
+
+def test_ambiguous_isin_skipped() -> None:
+    rows, _ = parse_navall(
+        _navall(
+            "119551;INFDUP0000001;-;Fund A;100.0000;20-Jun-2026",
+            "119552;INFDUP0000001;-;Fund B;200.0000;20-Jun-2026",
+            "119553;INFOK00000001;-;Fund C;50.0000;20-Jun-2026",
+        )
+    )
+    index = build_isin_index(rows)
+    assert "INFDUP0000001" not in index.by_isin
+    assert index.ambiguous == frozenset({"INFDUP0000001"})
+    assert index.by_isin["INFOK00000001"].scheme_code == "119553"
+    # Withholding the ISIN does not drop the schemes themselves.
+    assert {"119551", "119552"} <= index.by_code.keys()
+
+
+def test_same_isin_on_two_scheme_codes_is_ambiguous_even_with_equal_navs() -> None:
+    rows, _ = parse_navall(
+        _navall(
+            "119551;INFDUP0000001;-;Fund A;100.0000;20-Jun-2026",
+            "119552;INFDUP0000001;-;Fund B;100.0000;20-Jun-2026",
+        )
+    )
+    index = build_isin_index(rows)
+    assert "INFDUP0000001" not in index.by_isin
+    assert index.ambiguous == frozenset({"INFDUP0000001"})
+
+
+def test_same_scheme_code_repeated_keeps_one_row() -> None:
+    rows, _ = parse_navall(
+        _navall(
+            "119551;INFDUP0000001;-;Fund A;100.0000;19-Jun-2026",
+            "119551;INFDUP0000001;-;Fund A;100.0000;20-Jun-2026",
+        )
+    )
+    index = build_isin_index(rows)
+    assert index.by_isin["INFDUP0000001"].nav_date.isoformat() == "2026-06-20"
+    assert index.ambiguous == frozenset()
+
+
+def test_same_isin_in_both_columns_of_one_scheme_is_not_ambiguous() -> None:
+    rows, _ = parse_navall(_navall("119551;INFDUP0000001;INFDUP0000001;Fund A;100.0;20-Jun-2026"))
+    index = build_isin_index(rows)
+    assert index.by_isin["INFDUP0000001"].scheme_code == "119551"
+    assert index.ambiguous == frozenset()
+
+
+def test_index_covers_both_isin_columns_and_scheme_code() -> None:
+    rows, _ = parse_navall(
+        _navall("119551;INF209KA12Z1;INF209KA13Z9;ABSL Fund;105.9219;20-Jun-2026")
+    )
+    index = build_isin_index(rows)
+    assert index.by_isin["INF209KA12Z1"] is index.by_isin["INF209KA13Z9"]
+    assert index.by_code["119551"].scheme_name == "ABSL Fund"
+    assert "000000" not in index.by_code

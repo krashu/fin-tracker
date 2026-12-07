@@ -57,3 +57,12 @@ export function trailingWeeksWindow(
   );
   return { start: toLocalYMD(start), end: toLocalYMD(now) };
 }
+
+/**
+ * Parse a backend instant. Stored instants are naive UTC with no `Z` (ADR-0022 rule 22),
+ * and `new Date("2026-06-24T06:00:01")` reads that as LOCAL time, so the offset-less
+ * string gets a `Z` first. A string that already carries an offset is left alone.
+ */
+export function parseUtcInstant(s: string): Date {
+  return new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(s) ? s : `${s}Z`);
+}

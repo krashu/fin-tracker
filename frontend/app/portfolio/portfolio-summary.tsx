@@ -4,9 +4,9 @@
  * Investment portfolio dashboard (PRD §F8 view 6) — four KPI tiles plus an
  * asset-class allocation donut, from GET /portfolio/summary.
  *
- * Money (value / invested / unrealized P&L) is over NAV-bearing holdings only
- * (null-NAV count ₹0, per the cross-part rule); the unpriced count is surfaced
- * as a footnote on the value tile. Returns (XIRR) and allocation % are ratios,
+ * Money (value / invested / unrealized P&L) is over every holding PriceBook values,
+ * trade-priced ones included (ADR-0022 rule 4); the trade-priced and left-out counts
+ * are surfaced as a footnote on the value tile. Returns (XIRR) and allocation % are ratios,
  * not magnitudes, so they are never masked by the hide-balance toggle — and the
  * donut is fed **percentages, not rupees**, so it needs no blur either (only the
  * ₹ tiles wrap <Sensitive>).
@@ -65,9 +65,9 @@ export function PortfolioSummary({ hideTiles = false }: { hideTiles?: boolean } 
   const returnType =
     data?.return_type ?? (data?.xirr != null ? "xirr" : null);
 
-  // Every holding unpriced: value is ₹0 by the null-NAV rule, so pnl = −invested
+  // Every holding left out (none valued): value is ₹0, so pnl = −invested
   // and pnl/invested = −100% — a misleading "total loss" when we simply can't
-  // value the positions yet (the "N unpriced (₹0)" footnote explains the ₹0). Show
+  // value the positions yet (the "N unpriced (left out)" footnote explains the ₹0). Show
   // "—" for both the figure and the % in that case. Empty portfolio (invested 0)
   // is unaffected (still ₹0); partial-unpriced is left to the backend contract.
   const allUnpriced = ready && data.current_value_paise === 0 && invested > 0;
@@ -93,7 +93,10 @@ export function PortfolioSummary({ hideTiles = false }: { hideTiles?: boolean } 
     <div className={cn(!hideTiles && "mt-6", "flex flex-col gap-5")}>
       {!hideTiles && (
         <>
-          {ready && data.holdings_count > 0 ? (
+          {ready &&
+          data.holdings_count > 0 &&
+          data.trade_priced_count === 0 &&
+          data.fx_unavailable_count === 0 ? (
             <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
               <span className="size-1.5 rounded-full bg-emerald-500" />
               <span>Prices up to date</span>
@@ -107,13 +110,13 @@ export function PortfolioSummary({ hideTiles = false }: { hideTiles?: boolean } 
               <span className="text-muted-foreground">
                 {data.holdings_count} holding
                 {data.holdings_count === 1 ? "" : "s"}
-                {data.null_nav_count > 0
-                  ? ` · ${data.null_nav_count} unpriced (₹0)`
+                {data.trade_priced_count > 0
+                  ? ` · ${data.trade_priced_count} at last trade price`
                   : ""}
-                {/* Deliberately not "unpriced": these holdings DO have a NAV —
-                    they're excluded because no USD→INR rate is cached. */}
+                {/* Left out of the totals: PriceBook found no price, or a USD
+                    price with no USD→INR rate. */}
                 {data.fx_unavailable_count > 0
-                  ? ` · ${data.fx_unavailable_count} excluded (no FX rate)`
+                  ? ` · ${data.fx_unavailable_count} unpriced (left out)`
                   : ""}
               </span>
             ) : null
@@ -241,16 +244,13 @@ export function PortfolioSummary({ hideTiles = false }: { hideTiles?: boolean } 
       <AllocationDonut
         allocations={data?.allocations ?? []}
         ready={ready}
-        // All THREE buckets, because they are disjoint and exhaustive over the
-        // holdings set (holdings_service._rollup): priced, unpriced, and
-        // priced-but-no-FX-rate. Omitting fx_unavailable_count drew "No
-        // investments yet — record a buy" directly under a tile reading
-        // "0 holdings · 1 excluded (no FX rate)".
+        // Both buckets, because they are disjoint and exhaustive over the holdings
+        // set (holdings_service.summarize_holdings): valued (trade-priced ones
+        // included) and left out. Only fx_unavailable_count can make holdings "not
+        // valued", so omitting it drew "No investments yet — record a buy" directly
+        // under a tile reading "0 holdings · 1 unpriced (left out)".
         hasHoldings={
-          (data?.holdings_count ?? 0) +
-            (data?.null_nav_count ?? 0) +
-            (data?.fx_unavailable_count ?? 0) >
-          0
+          (data?.holdings_count ?? 0) + (data?.fx_unavailable_count ?? 0) > 0
         }
       />
     </div>

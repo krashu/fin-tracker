@@ -98,7 +98,6 @@ of a switch. Both columns follow one invariant set.
     `::test_commit_links_a_covered_card_bill_debit_to_a_card_payment_on_the_board`,
     `::test_commit_links_a_later_card_payment_to_a_covered_card_bill_debit`,
     `tests/services/test_reconciliation_service.py::test_card_bill_gate_reads_the_card_statements_in_one_query`,
-    `tests/test_migration_parity.py::test_card_bill_category_migration_archives_the_seed_and_keeps_rows`,
     `frontend/app/imports/review/[batchId]/review-queue.test.tsx` ("offers 'Card bill payment' on a
     flagged bank debit, with the card-side copy")
 7c. **An unmatched card payment is a transfer.** At a card batch's commit, a credit flagged as a bill

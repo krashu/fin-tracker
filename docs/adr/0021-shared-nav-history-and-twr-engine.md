@@ -1,12 +1,13 @@
-# ADR-0021: Shared reference pricing (Market NAV History) & Time-Weighted Return (TWR) Cache Foundation
+# ADR-0021: Shared reference pricing (Market NAV History) & the Time-Weighted Return (TWR) engine
 
 **Status**: Accepted
-**Date**: 2026-11-21 (decided)
+**Date**: 2026-11-21 (decided) · **Revised**: 2026-12-06
 **Scope**: PRD §F7 (Investment tracking), §F8 (Dashboards views 4–6), §F9 (Live updates) ·
-`backend/app/models/market_nav_history.py`, `backend/app/services/market_data_service.py`,
-`backend/app/jobs/backfill_nav.py`, `backend/alembic/versions/0052_market_nav_history.py`
+`backend/app/models/market_pricing.py`, `backend/app/services/market_pricing/` (`store`, `query`,
+`symbols`), `backend/alembic/versions/0001_baseline.py`
 **Supersedes / Related**: ADR-0001 (SQLite/Postgres portability), ADR-0003 (Tenant isolation & global tables),
-ADR-0016 (FX stamped at transaction date), ADR-0018 (Foreign return waterfall)
+ADR-0016 (FX stamped at transaction date), ADR-0018 (Foreign return waterfall), ADR-0022 (price
+refresh and valuation reads)
 
 ---
 
@@ -30,17 +31,17 @@ If historical NAV/prices were stored per-user on individual `instruments`:
 
 ## Decision
 
-1. **Global Reference Pricing Table (`market_nav_history`)**:
-   Establish a global, system-wide table `market_nav_history` with no `user_id`. Queries for the same
-   price key (`ISIN` for mutual funds, `EXCHANGE:SYMBOL` for stocks/ETFs) share the identical cached rows
-   across all users in the system.
+1. **Global Reference Pricing Tables (`market_instruments`, `market_price_history`)**:
+   Establish global, system-wide tables with no `user_id`. `market_instruments` holds one row for each
+   price key, and `market_price_history` holds its daily prices. All users who hold the same price key
+   read the same rows.
 2. **Integer Micro-Units ($10^{-4}$ Precision)**:
    Store prices as 64-bit `BigInteger` (`nav_micros`) in $10^{-4}$ currency minor units.
    - 100 micro-units = 1 paise (or 1 cent).
    - 10,000 micro-units = 1 whole currency unit (₹1.0000 or $1.0000).
    - Zero floating-point columns.
 3. **Sparse Storage Policy**:
-   Only actual trading days with published market quotes are persisted in `market_nav_history`.
+   Only actual trading days with published market quotes are persisted in `market_price_history`.
    Weekend and holiday valuations are never populated as duplicate DB rows.
 4. **In-Memory LOCF (Last Observation Carried Forward)**:
    Downstream valuation services (e.g., forward-sweep TWR engine) apply LOCF in-memory across calendar date
@@ -50,27 +51,33 @@ If historical NAV/prices were stored per-user on individual `instruments`:
 
 ## Rules
 
-1. **`market_nav_history` is global-by-design (ADR-0003 exception).**
-   Like `benchmarks`, `benchmark_nav`, and `fx_rates`, `market_nav_history` does not carry `user_id`.
-   It is registered in `GLOBAL_TABLES` in `tests/owned_tables.py`. Teardown of a user never deletes market
-   history rows.
-2. **Natural key is `(price_key, nav_date)`.**
-   Enforced via `UniqueConstraint("price_key", "nav_date", name="uq_market_nav_key_date")`.
-   `price_key` is standardized as:
-   - 12-character ISIN for Indian mutual funds (e.g., `INF879O01027`).
+1. **The `market_*` tables are global-by-design (ADR-0003 exception).**
+   Like `benchmarks` and `fx_rates`, the market tables (`market_instruments`, `market_price_history`,
+   `market_corporate_actions`, `price_sync_runs`) do not carry `user_id`.
+   They are registered in `GLOBAL_TABLES` in `tests/owned_tables.py`. Teardown of a user never deletes
+   market rows.
+2. **`market_instruments.price_key` is unique, and a price row is keyed by `(instrument_id, nav_date)`.**
+   The primary key of `market_price_history` enforces the second part. `price_key_for` (ADR-0022) is the
+   only map from an instrument to its key. `price_key` is standardized as:
+   - 12-character ISIN for Indian mutual funds (e.g., `INF879O01027`), or `AMFI:<scheme code>` for a fund
+     without an ISIN.
    - `EXCHANGE:SYMBOL` for exchange-traded securities (e.g., `NSE:TCS`, `BSE:500180`, `NASDAQ:AAPL`).
+   - `YAHOO:<ticker>` for a US security on an exchange other than NASDAQ or NYSE.
+   - `INDEX:<symbol>` for a price index (e.g., `INDEX:NSEI`).
 3. **NAV precision is strictly integer micro-units (`nav_micros`).**
    $\text{nav\_micros} = \text{round}(\text{Decimal}(\text{nav}) \times 10{,}000)$.
    Example: NAV ₹245.6789 $\to$ `2456789` micro-units $\to$ `24568` paise.
 4. **Sparse storage; no synthetic calendar days.**
-   Rows exist only for dates with published closing prices from upstream feeds (`mfapi`, `yahoo`, `amfi`, `nps`).
+   Rows exist only for dates with published closing prices from upstream feeds (`amfi`, `mfapi`, `yahoo`).
 5. **LOCF applied in-memory at read/evaluation time.**
    When pricing an instrument for a date without a direct quote (e.g., Sunday), the latest quote on or before
    that date is carried forward in memory. If no quote exists on or prior to the date, the price is resolved
    as missing.
-6. **Concurrent ingestion uses `insert_skip_existing`.**
-   Backfill jobs ingest historical quotes idempotently using `insert_skip_existing` with conflict columns
-   `["price_key", "nav_date"]`. Retrying or overlapping backfills never raise unique constraint errors.
+6. **Ingestion is an upsert that overwrites a changed price.**
+   A fetch upserts on `(instrument_id, nav_date)`. A new date inserts a row, a changed price overwrites
+   the stored price, and an identical price writes nothing. Retried or overlapping fetches never raise
+   unique constraint errors. The overwrite lets a corrected price from the source replace the stored
+   one.
 
 ---
 
@@ -80,3 +87,11 @@ If historical NAV/prices were stored per-user on individual `instruments`:
 - **High Computational Precision**: Integer micro-units eliminate float inaccuracies across long-running compounding and valuation sweeps.
 - **Storage Efficiency**: 10 years of trading days for an instrument requires only ~2,500 integer rows.
 - **Portability**: Schema adheres strictly to ADR-0001 (SQLite/Postgres cross-compatibility with standard `BigInteger`, `Date`, and `DateTime`).
+
+---
+
+## History
+
+- 2026-11-21 — Accepted.
+- 2026-12-06 — Table names, the price key, the feed list and the ingestion rule now match the code.
+  ADR-0022 owns the refresh and the valuation reads.

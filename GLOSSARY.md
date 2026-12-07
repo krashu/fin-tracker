@@ -260,6 +260,30 @@ State Bank of India's telegraphic-transfer buying rate, the rate Indian tax law 
 foreign-currency income.
 _Avoid_: SBI rate, tax FX rate
 
+**Price key**:
+The one identifier of a priced security, the same for every user who holds it: the ISIN of an Indian
+mutual fund (`INF879O01027`), `AMFI:<scheme code>` when only the scheme code is known (a benchmark,
+`AMFI:120716`), `EXCHANGE:SYMBOL` for a share or ETF on NSE, BSE, NASDAQ or NYSE (`NSE:TCS`,
+`NASDAQ:AAPL`), or `YAHOO:<ticker>` for a US share listed elsewhere. An instrument without a price
+key has no market price.
+_Avoid_: ticker, symbol (that is the instrument's own label), instrument id
+
+**Market price**:
+The closing price of one price key for one closed trading session, taken from a public feed and
+shared by every user.
+_Avoid_: NAV snapshot, quote, live price, current NAV
+
+**Pricing mode**:
+Where an instrument takes its price from: `market` (the market price of its price key) or `manual`
+(the user's manual valuation). Only an instrument whose class has a public feed can be `market`. A
+`market` instrument without a price key yet (a fund without its ISIN) takes its manual valuation.
+_Avoid_: price source (that is the label on one valuation), feed flag
+
+**Manual valuation**:
+A price, with its date, that the user enters for an instrument. It values a `manual` instrument, and
+a `market` instrument while that instrument has no market price.
+_Avoid_: current NAV, manual NAV, price override
+
 ## Users & tenancy
 
 **User**:
@@ -279,7 +303,7 @@ A table whose every row belongs to one user via `user_id`.
 _Avoid_: user table, private table
 
 **Global table**:
-A table with no `user_id` whose data is the same for every user (benchmarks, benchmark NAVs, FX rates).
+A table with no `user_id` whose data is the same for every user (benchmarks, market prices, FX rates).
 _Avoid_: shared table, reference table
 
 **Refresh family**:

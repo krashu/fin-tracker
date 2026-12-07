@@ -23,6 +23,9 @@ const mockDomesticHoldings: HoldingRead[] = [
     price_pnl_inr_paise: 150000,
     fx_pnl_inr_paise: 0,
     nav_staleness_days: 0,
+    price_source: "market",
+    price_as_of: "2026-05-01",
+    pricing_mode: "market",
     supports_price_feed: true,
   },
 ];
@@ -46,6 +49,9 @@ const mockUsHoldings: HoldingRead[] = [
     price_pnl_inr_paise: 860000,
     fx_pnl_inr_paise: 270000,
     nav_staleness_days: 1,
+    price_source: "market",
+    price_as_of: "2026-05-01",
+    pricing_mode: "market",
     supports_price_feed: true,
   },
 ];
@@ -115,7 +121,7 @@ describe("HoldingsSummaryCards", () => {
     expect(dashes.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("suppresses misleading -100% loss when all holdings are unpriced (null-NAV)", () => {
+  it("suppresses misleading -100% loss when all holdings are unpriced", () => {
     const unpricedHolding: HoldingRead = {
       ...mockDomesticHoldings[0],
       current_nav: null,
@@ -123,6 +129,8 @@ describe("HoldingsSummaryCards", () => {
       current_value_inr_paise: null,
       unrealized_pnl_native_paise: null,
       unrealized_pnl_inr_paise: null,
+      price_source: null,
+      price_as_of: null,
     };
 
     renderWithProviders(
@@ -137,5 +145,57 @@ describe("HoldingsSummaryCards", () => {
     // Gain/loss renders dash "—" instead of misleading total loss
     expect(screen.getByText("—")).toBeInTheDocument();
     expect(screen.queryByText(/−100/)).not.toBeInTheDocument();
+  });
+
+  it("shows a trade-priced holding as valued at its last trade price, not unpriced", () => {
+    const tradePriced: HoldingRead = {
+      ...mockDomesticHoldings[0],
+      current_nav: "1500.00",
+      current_value_native_paise: 1500000,
+      current_value_inr_paise: 1500000,
+      unrealized_pnl_native_paise: 0,
+      unrealized_pnl_inr_paise: 0,
+      price_source: "trade",
+      price_as_of: "2026-05-01",
+    };
+
+    renderWithProviders(
+      <HoldingsSummaryCards holdings={[tradePriced]} selectedAccount={null} />,
+      { initialBalanceHidden: false },
+    );
+
+    expect(screen.getByText("1 at last trade price")).toBeInTheDocument();
+    expect(screen.queryByText(/unpriced/)).not.toBeInTheDocument();
+    // Valued, so the gain/loss is a real 0.0%, not suppressed to a dash.
+    expect(screen.queryByText("—")).not.toBeInTheDocument();
+  });
+
+  it("shows trade-priced and unvalued holdings side by side", () => {
+    const tradePriced: HoldingRead = {
+      ...mockDomesticHoldings[0],
+      price_source: "trade",
+    };
+    const unvalued: HoldingRead = {
+      ...mockDomesticHoldings[0],
+      instrument_id: 3,
+      current_nav: null,
+      current_value_native_paise: null,
+      current_value_inr_paise: null,
+      unrealized_pnl_native_paise: null,
+      unrealized_pnl_inr_paise: null,
+      price_source: null,
+      price_as_of: null,
+    };
+
+    renderWithProviders(
+      <HoldingsSummaryCards
+        holdings={[tradePriced, unvalued]}
+        selectedAccount={null}
+      />,
+      { initialBalanceHidden: false },
+    );
+
+    expect(screen.getByText("1 at last trade price")).toBeInTheDocument();
+    expect(screen.getByText("· 1 unpriced (₹0)")).toBeInTheDocument();
   });
 });

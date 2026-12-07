@@ -517,8 +517,8 @@ def _persist_transactions(
         # capitalised cell fingerprint differently from the native twin (so the row staged as
         # a duplicate instead of deduping) AND blocked auto-tagging forever, because both
         # prefetch maps key on the lowercase form. The stored column is normalized too, which
-        # is what ADR-0006's recompute procedure reads (migration 0025 keys on the column, not
-        # on merchant_raw — which is nullable here).
+        # is what ADR-0006's recompute procedure reads (it keys on the column, not on
+        # merchant_raw — which is nullable here).
         merchant_normalized = normalize_merchant(row.merchant_normalized)
         fingerprint = transaction_fingerprint(
             txn_date=row.date,

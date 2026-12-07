@@ -10,8 +10,8 @@ inherent — means a future hardening (a new dialect's error format, say) lands 
 rule-pin writes (``pin_tag`` / ``pin_label``) share.
 
 :func:`insert_skip_existing` centralises the dialect-aware ``ON CONFLICT DO NOTHING``
-bulk insert the external-source backfills (``fx_rates``, ``benchmark_nav``) each had
-their own byte-identical copy of; :func:`insert_or_increment` is the single-statement
+bulk insert the external-source backfills (``fx_rates``) once copied by hand;
+:func:`insert_or_increment` is the single-statement
 ``ON CONFLICT DO UPDATE`` counter bump behind ``record_tag`` / ``record_label``
 (ADR-0004 rule 7). Both build their statement through :func:`_dialect_insert`, the only
 runtime ``if dialect == "sqlite" / elif "postgresql"`` fork in ``app/`` — precisely the
@@ -115,7 +115,7 @@ def insert_skip_existing(
 ) -> None:
     """Bulk ``INSERT … ON CONFLICT (conflict_cols) DO NOTHING`` for ``model``.
 
-    The external-source backfills (``fx_rates``, ``benchmark_nav``) share this: each
+    The external-source backfill (``fx_rates``) uses this: it
     is keyed on a natural key with no per-row user decision, so a concurrent refresh
     should skip rather than crash on the unique index. ``label`` names the table in
     the unsupported-dialect error.

@@ -18,24 +18,19 @@ from app.models import (
     ImportBatch,
     PeerContact,
     PeerEntry,
-    PortfolioDailySnapshot,
     Transaction,
 )
 
-# ADR-0003 & ADR-0021: the only tables without an owner. ``users`` is the tenant root itself.
+# ADR-0003, ADR-0021 & ADR-0022: the only tables without an owner.
+# ``users`` is the tenant root itself.
 GLOBAL_TABLES = frozenset(
     {
         "benchmarks",
-        "benchmark_nav",
         "fx_rates",
         "market_instruments",
         "market_price_history",
-        "market_price_coverage",
         "market_corporate_actions",
-        "market_instrument_pins",
-        "market_price_jobs",
-        "market_host_state",
-        "market_task_runs",
+        "price_sync_runs",
     }
 )
 TENANT_ROOT = "users"
@@ -99,19 +94,6 @@ def seed_rows_demo_seed_lacks(session: Session, user_id: UUID) -> None:
             direction="you_gave",
         )
         session.add(entry)
-        session.flush()
-    if rows_owned_by(session, PortfolioDailySnapshot.__table__, user_id) == 0:
-        snapshot = PortfolioDailySnapshot(
-            user_id=user_id,
-            scope_type="all",
-            scope_id=0,
-            snapshot_date=clock.today(),
-            portfolio_value_paise=100000,
-            invested_capital_paise=100000,
-            net_cashflow_paise=100000,
-            twr_index_micros=1000000,
-        )
-        session.add(snapshot)
         session.flush()
     if rows_owned_by(session, AllocationTarget.__table__, user_id) == 0:
         target = AllocationTarget(
